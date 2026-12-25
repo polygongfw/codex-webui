@@ -2,6 +2,8 @@ import { codexInterfaceMark } from './codex-brand.js';
 import { createDomI18n, createI18n } from './i18n.js';
 
 const $=selector=>document.querySelector(selector);
+const WEBUI_BASE=(()=>{const v=document.querySelector('meta[name="webui-base"]')?.getAttribute('content')||'';return /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(v)?v:'';})();
+const withBase=path=>`${WEBUI_BASE}${path}`;
 const i18n=globalThis.__codexWebuiI18n||createI18n();
 globalThis.__codexWebuiI18n=i18n;
 globalThis.__codexWebuiDomI18n=globalThis.__codexWebuiDomI18n||createDomI18n(i18n);
@@ -27,7 +29,7 @@ function start(){
     event.preventDefault();error.hidden=true;
     if(mode==='setup'&&input.value.length<12){error.textContent=t('Password must be at least 12 characters');error.hidden=false;input.focus();return}
     if(mode==='setup'&&input.value!==confirmInput.value){error.textContent=t('Passwords do not match');error.hidden=false;confirmInput.select();return}
-    const endpoint=mode==='setup'?'/api/auth/setup':'/api/auth/login';
+    const endpoint=withBase(mode==='setup'?'/api/auth/setup':'/api/auth/login');
     button.disabled=true;button.textContent=t(mode==='setup'?'Setting password…':'Logging in…');
     try{
       const response=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:input.value})});

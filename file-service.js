@@ -1,16 +1,21 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isSensitivePath, isWindowsUnsafePath, realPath } from "./security-paths.js";
 
 export const LOCAL_FILE_MAX_BYTES = 512 * 1024 * 1024;
 
-const inside = (candidate, root) => candidate === root || candidate.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+const inside = (candidate, root) => {
+  const a = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const b = process.platform === "win32" ? root.toLowerCase() : root;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : `${b}${sep}`);
+};
 
 function canonicalRoots(roots) {
   const result = [];
   for (const root of roots || []) {
     try {
-      const canonical = realpathSync(resolve(root));
+      const canonical = realPath(resolve(root));
       if (!result.includes(canonical)) result.push(canonical);
     } catch { /* Ignore unavailable roots. */ }
   }
@@ -36,17 +41,20 @@ export function resolveLocalFile(input, {
   cwd = process.cwd(),
   home = process.env.HOME || process.cwd(),
   allowedRoots = [home],
+  allowTempRoots = [],
   maxBytes = LOCAL_FILE_MAX_BYTES,
 } = {}) {
   const expanded = expandFilePath(input, home);
+  if (isWindowsUnsafePath(expanded)) throw new Error("Invalid file path");
   const candidate = resolve(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
   const roots = canonicalRoots(allowedRoots);
   if (!roots.length) throw new Error("No file roots are available");
 
   const metadata = lstatSync(candidate);
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error("File not found");
-  const path = realpathSync(candidate);
+  const path = realPath(candidate);
   if (!roots.some(root => inside(path, root))) throw new Error("File is outside allowed roots");
+  if (isSensitivePath(path, { allowTempRoots })) throw new Error("File access denied");
 
   const size = statSync(path).size;
   if (size > maxBytes) throw new Error("File is too large");

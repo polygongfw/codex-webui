@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { statSync, createReadStream, existsSync, readFileSync } from "node:fs";
+import { statSync, createReadStream, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join, relative, resolve, extname, basename } from "node:path";
+import { join, relative, resolve, extname, basename, isAbsolute } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { readWorkspaceContext } from "./workspace-context.js";
 import { searchWorkspaceFiles } from "./file-search.js";
 import { resolveLocalFile } from "./file-service.js";
 import { resolveLocalImage } from "./image-service.js";
+import { isSafeUploadFilename, realPath } from "./security-paths.js";
 import { createSidebarProjects } from "./sidebar-projects.js";
 import { LiveSessionStore } from "./live-session-service.js";
 import {
@@ -44,6 +45,9 @@ const host = process.env.HOST || "127.0.0.1";
 const port = Number(process.env.PORT || 8899);
 const accessToken = process.env.CODEX_WEBUI_ACCESS_TOKEN || null;
 const environmentPassword = process.env.CODEX_WEBUI_PASSWORD || null;
+delete process.env.CODEX_WEBUI_ACCESS_TOKEN;
+delete process.env.CODEX_WEBUI_PASSWORD;
+delete process.env.CODEX_TUNNEL_TOKEN;
 const managedPasswordPath = passwordStorePath();
 let managedPassword: StoredPassword | null = environmentPassword || accessToken ? null : loadStoredPassword(managedPasswordPath);
 let authSecret = environmentPassword || accessToken || storedPasswordSessionSecret(managedPassword);
@@ -60,9 +64,40 @@ if (projectless && !configuredReviewRoot) {
   throw new Error("CODEX_WEBUI_REVIEW_ROOT is required when CODEX_WEBUI_PROJECTLESS=true");
 }
 const defaultCwd = resolve(process.env.CODEX_WEBUI_CWD || (projectless ? homeDir : appRoot));
+const uploadRoot = resolve(tmpdir(), "codex-webui-uploads");
+const tempAllowRoots = [uploadRoot, resolve(tmpdir())];
+const UPLOAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const UPLOAD_DIR_MAX_BYTES = 200 * 1024 * 1024;
+function pruneUploadDir() {
+  let total = 0;
+  try {
+    if (!existsSync(uploadRoot)) return 0;
+    const cutoff = Date.now() - UPLOAD_MAX_AGE_MS;
+    for (const name of readdirSync(uploadRoot)) {
+      const p = join(uploadRoot, name);
+      try {
+        const st = statSync(p);
+        if (st.mtimeMs < cutoff) { rmSync(p, { recursive: true, force: true }); continue; }
+        if (st.isDirectory()) {
+          for (const sub of readdirSync(p)) {
+            try { total += statSync(join(p, sub)).size; } catch {}
+          }
+        } else if (st.isFile()) {
+          total += st.size;
+        }
+      } catch {}
+    }
+  } catch {}
+  return total;
+}
+pruneUploadDir();
 const browseRoots = defaultBrowseRoots(homeDir);
-const imageRoots = [...new Set([...browseRoots, resolve(tmpdir()), resolve("/tmp")])];
-const fileRoots = [...new Set([...browseRoots, defaultCwd, resolve(tmpdir()), resolve("/tmp")])];
+const workspaceRoots = [...new Set([...browseRoots, defaultCwd])];
+const proxiedWorkspaceRoots = [defaultCwd];
+const imageRoots = [...new Set([...workspaceRoots, uploadRoot, resolve(tmpdir()), resolve("/tmp")])];
+const proxiedImageRoots = [...new Set([defaultCwd, uploadRoot, resolve(tmpdir())])];
+const fileRoots = [...new Set([...workspaceRoots, uploadRoot, resolve(tmpdir()), resolve("/tmp")])];
+const proxiedFileRoots = [...new Set([defaultCwd, uploadRoot])];
 const reviewRoots = [resolve(configuredReviewRoot || defaultCwd)];
 const clients = new Set<WebSocket>();
 const sseClients = new Set<ServerResponse>();
@@ -253,8 +288,11 @@ async function readLiveThread(threadId: unknown) {
     path = threadPaths.get(threadId);
   }
   if (!path) return { active: false, turn: null, lastEventAt: null };
-  const child = relative(codexSessionsRoot, resolve(path));
-  const safePath = child && !child.startsWith("..") ? resolveSafeRegularFile(codexSessionsRoot, child) : null;
+  let canonRoot = resolve(codexSessionsRoot);
+  let canonPath = resolve(path);
+  try { canonRoot = realPath(canonRoot); canonPath = realPath(canonPath); } catch {}
+  const child = relative(canonRoot, canonPath);
+  const safePath = child && !child.startsWith("..") && !isAbsolute(child) ? resolveSafeRegularFile(canonRoot, child) : null;
   if (!safePath) throw new Error("Thread rollout is outside the Codex sessions directory");
   return liveSessions.read(safePath);
 }
@@ -387,6 +425,22 @@ const mime: Record<string, string> = {
   ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
 };
 
+const disableTerminal = process.env.CODEX_WEBUI_DISABLE_TERMINAL === "1" || process.env.CODEX_WEBUI_DISABLE_TERMINAL === "true";
+const allowedBasePath = (() => {
+  const raw = (process.env.CODEX_WEBUI_ALLOWED_BASE_PATH || "").trim();
+  if (!raw || raw === "/") return "";
+  const clean = "/" + raw.replace(/^\/+|\/+$/g, "");
+  if (!/^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(clean)) {
+    throw new Error(`Invalid CODEX_WEBUI_ALLOWED_BASE_PATH: ${raw}`);
+  }
+  return clean;
+})();
+const isProxiedRequest = (req: IncomingMessage) => Boolean(req.headers["x-forwarded-for"] || req.headers.forwarded || req.headers["x-real-ip"]);
+const requestBasePath = (req: IncomingMessage) => {
+  if (!allowedBasePath) return "";
+  const hdr = req.headers["x-webui-base"];
+  return typeof hdr === "string" && hdr === allowedBasePath ? allowedBasePath : "";
+};
 const clientConfig = { home: homeDir, defaultCwd, reviewRoot: reviewRoots[0], projectless };
 const versionedAssets = new Set(["/style.css", "/app.bundle.js", "/auth-bootstrap.js", "/favicon.svg"]);
 const assetVersions = new Map<string, { stamp: string; version: string }>();
@@ -403,23 +457,26 @@ function assetVersion(path: string) {
   return version;
 }
 
-function sendShell(res: ServerResponse, authenticated: boolean) {
+function sendShell(res: ServerResponse, authenticated: boolean, reqBase = "", terminalDisabled = false) {
   const file = resolvePublicAsset("/", publicDir);
   if (!file) {
     res.writeHead(404);
     res.end("Not found");
     return;
   }
-  const startup = authenticated
+  const baseMeta = reqBase ? `<meta name="webui-base" content="${reqBase}">` : "";
+  const noTermMeta = terminalDisabled ? '<meta name="webui-no-terminal" content="1">' : "";
+  const startup = (authenticated
     ? `<meta name="webui-config" content="${encodeURIComponent(JSON.stringify(clientConfig))}">`
-    : passwordSetupRequired() ? '<meta name="webui-setup">' : "";
+    : passwordSetupRequired() ? '<meta name="webui-setup">' : "") + baseMeta + noTermMeta;
   const styles = authenticated ? '<link rel="stylesheet" href="/vendor/katex/katex.min.css"><link rel="stylesheet" href="/vendor/xterm/xterm.css">' : "";
   const html = readFileSync(file, "utf8")
     .replace("__ENTRY__", authenticated ? "/app.bundle.js" : "/auth-bootstrap.js")
     .replace("__STYLES__", styles)
-    .replace(/(href|src)="(\/[^"]+)"/g, (tag, attr, path) => {
+    .replace(/(href|src)="(\/[^"]+)"/g, (_tag, attr, path) => {
       const version = versionedAssets.has(path) && assetVersion(path);
-      return version ? `${attr}="${path}?v=${version}"` : tag;
+      const target = `${reqBase}${path}`;
+      return version ? `${attr}="${target}?v=${version}"` : `${attr}="${target}"`;
     })
     .replace("__STARTUP__", startup);
   res.writeHead(200, { "content-type": mime[".html"], "cache-control": "private, no-store" });
@@ -439,7 +496,7 @@ const server = createServer(async (req, res) => {
   const appRoute = req.method === "GET" && (decodedPathname === "/" || /^\/settings(?:\/[^/]+)?\/?$/.test(decodedPathname));
   const authenticated = isAuthorizedHttpRequest(req, authSecret);
   if (appRoute || decodedPathname === "/" || decodedPathname === "/index.html") {
-    sendShell(res, authenticated);
+    sendShell(res, authenticated, requestBasePath(req), disableTerminal || isProxiedRequest(req));
     return;
   }
   const loginAssets = new Set(["/style.css", "/favicon.svg", "/auth-bootstrap.js", "/i18n.js", "/codex-brand.js"]);
@@ -574,7 +631,8 @@ const server = createServer(async (req, res) => {
   }
   if (url.pathname === "/api/workspace/context") {
     try {
-      const context = readWorkspaceContext(url.searchParams.get("cwd") || defaultCwd, browseRoots);
+      const allowedWsRoots = isProxiedRequest(req) ? proxiedWorkspaceRoots : workspaceRoots;
+      const context = readWorkspaceContext(url.searchParams.get("cwd") || defaultCwd, allowedWsRoots);
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify(context));
     } catch (error) {
@@ -587,7 +645,8 @@ const server = createServer(async (req, res) => {
     try {
       const cwd = url.searchParams.get("cwd") || defaultCwd;
       const query = url.searchParams.get("query") || "";
-      const items = await searchWorkspaceFiles(cwd, query, { allowedRoots: browseRoots, limit: 30 });
+      const allowedWsRoots = isProxiedRequest(req) ? proxiedWorkspaceRoots : workspaceRoots;
+      const items = await searchWorkspaceFiles(cwd, query, { allowedRoots: allowedWsRoots, allowTempRoots: tempAllowRoots, limit: 30 });
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify({ cwd, query, items }));
     } catch (error) {
@@ -608,8 +667,13 @@ const server = createServer(async (req, res) => {
     const maxBytes = 25 * 1024 * 1024;
     const name = basename((url.searchParams.get("name") || "").replaceAll("\\", "/"))
       .replace(/[\u0000-\u001f\u007f]/g, "_");
-    if (!name || name === "." || name === ".." || Buffer.byteLength(name) > 255) {
+    if (!isSafeUploadFilename(name)) {
       return reply(400, { error: "Invalid file name" });
+    }
+    const currentUploadBytes = pruneUploadDir();
+    if (currentUploadBytes + Math.max(0, Number(req.headers["content-length"]) || 0) > UPLOAD_DIR_MAX_BYTES) {
+      req.resume();
+      return reply(507, { error: "Upload storage limit reached" });
     }
     if (Number(req.headers["content-length"]) > maxBytes) {
       req.resume();
@@ -625,9 +689,13 @@ const server = createServer(async (req, res) => {
           req.resume();
           return reply(413, { error: "Files must be 25 MB or smaller" });
         }
+        if (currentUploadBytes + size > UPLOAD_DIR_MAX_BYTES) {
+          req.resume();
+          return reply(507, { error: "Upload storage limit reached" });
+        }
         chunks.push(chunk);
       }
-      const root = join(appRoot, "tmp");
+      const root = uploadRoot;
       await mkdir(root, { recursive: true, mode: 0o700 });
       if (!(await lstat(root)).isDirectory()) throw new Error("Upload directory is unavailable");
       directory = await mkdtemp(join(root, "attachment-"));
@@ -650,7 +718,8 @@ const server = createServer(async (req, res) => {
       const file = resolveLocalFile(url.searchParams.get("path"), {
         cwd: url.searchParams.get("cwd") || defaultCwd,
         home: homeDir,
-        allowedRoots: fileRoots,
+        allowedRoots: isProxiedRequest(req) ? proxiedFileRoots : fileRoots,
+        allowTempRoots: tempAllowRoots,
       });
       res.writeHead(200, {
         "content-type": "application/octet-stream",
@@ -680,7 +749,8 @@ const server = createServer(async (req, res) => {
       const image = resolveLocalImage(url.searchParams.get("path"), {
         cwd: url.searchParams.get("cwd") || defaultCwd,
         home: homeDir,
-        allowedRoots: imageRoots,
+        allowedRoots: isProxiedRequest(req) ? proxiedImageRoots : imageRoots,
+        allowTempRoots: tempAllowRoots,
       });
       res.writeHead(200, {
         "content-type": image.contentType,
@@ -738,9 +808,11 @@ const server = createServer(async (req, res) => {
   }
   if (url.pathname === "/api/folders") {
     try {
+      const allowedWsRoots = isProxiedRequest(req) ? proxiedWorkspaceRoots : workspaceRoots;
       const workspaceRoot = url.searchParams.get("workspaceRoot");
-      const roots = workspaceRoot ? [resolveBrowsePath(workspaceRoot, [...browseRoots, defaultCwd], homeDir)] : browseRoots;
-      const path = resolveBrowsePath(url.searchParams.get("path") || workspaceRoot || "~", roots, homeDir);
+      const fallbackBrowse = isProxiedRequest(req) ? defaultCwd : "~";
+      const roots = workspaceRoot ? [resolveBrowsePath(workspaceRoot, allowedWsRoots, homeDir)] : allowedWsRoots;
+      const path = resolveBrowsePath(url.searchParams.get("path") || workspaceRoot || fallbackBrowse, roots, homeDir);
       if (!isDirectory(path)) throw new Error("Directory not found");
       const listing = listFolders(path, roots, { includeFiles: Boolean(workspaceRoot) });
       res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
@@ -758,12 +830,23 @@ const server = createServer(async (req, res) => {
       return;
     }
     let body = "";
+    let tooLarge = false;
     req.setEncoding("utf8");
     req.on("data", chunk => {
+      if (tooLarge) return;
+      if (Buffer.byteLength(body) + Buffer.byteLength(chunk) > 2_000_000) {
+        tooLarge = true;
+        body = "";
+        return;
+      }
       body += chunk;
-      if (body.length > 2_000_000) req.destroy(new Error("Review patch payload too large"));
     });
     req.on("end", async () => {
+      if (tooLarge) {
+        res.writeHead(413, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify({ error: "Review patch payload too large" }));
+        return;
+      }
       let requestPayload: ReturnType<typeof parseReviewPatchRequest> | null = null;
       let operationStarted = false;
       let success = false;
@@ -833,14 +916,40 @@ const wss = new WebSocketServer({ noServer: true });
 const terminalWss = new WebSocketServer({ noServer: true });
 server.on("upgrade", (req, socket, head) => {
   let pathname = "";
-  try { pathname = new URL(req.url || "/", "http://localhost").pathname; }
+  try { pathname = decodeURIComponent(new URL(req.url || "/", "http://localhost").pathname); }
   catch { socket.destroy(); return; }
-  if ((pathname !== "/ws" && pathname !== "/terminal") || !isAuthorizedHttpRequest(req, authSecret)) {
+  if (pathname !== "/ws" && pathname !== "/terminal") {
+    const body = JSON.stringify({ error: "Not found" });
+    socket.end([
+      "HTTP/1.1 404 Not Found",
+      "Connection: close",
+      "Content-Type: application/json; charset=utf-8",
+      `Content-Length: ${Buffer.byteLength(body)}`,
+      "X-Content-Type-Options: nosniff",
+      "",
+      body,
+    ].join("\r\n"));
+    return;
+  }
+  if (!isAuthorizedHttpRequest(req, authSecret)) {
     const body = JSON.stringify({ error: "Authentication required" });
     socket.end([
       "HTTP/1.1 401 Unauthorized",
       "Connection: close",
       'WWW-Authenticate: Basic realm="Codex WebUI", charset="UTF-8"',
+      "Content-Type: application/json; charset=utf-8",
+      `Content-Length: ${Buffer.byteLength(body)}`,
+      "X-Content-Type-Options: nosniff",
+      "",
+      body,
+    ].join("\r\n"));
+    return;
+  }
+  if (pathname === "/terminal" && (disableTerminal || isProxiedRequest(req))) {
+    const body = JSON.stringify({ error: "Terminal disabled for remote access" });
+    socket.end([
+      "HTTP/1.1 403 Forbidden",
+      "Connection: close",
       "Content-Type: application/json; charset=utf-8",
       `Content-Length: ${Buffer.byteLength(body)}`,
       "X-Content-Type-Options: nosniff",
@@ -865,7 +974,7 @@ terminalWss.on("connection", (client, req) => {
   let terminal: ReturnType<typeof createTerminalSession> | null = null;
   try {
     const url = new URL(req.url || "/terminal", "http://localhost");
-    const cwd = resolveTerminalCwd(url.searchParams.get("cwd"), browseRoots, defaultCwd);
+    const cwd = resolveTerminalCwd(url.searchParams.get("cwd"), workspaceRoots, defaultCwd);
     terminal = createTerminalSession({
       cwd,
       cols: 100,

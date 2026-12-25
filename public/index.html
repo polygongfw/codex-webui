@@ -7,7 +7,9 @@ __STARTUP__
 <script>
 if (document.querySelector('meta[name="webui-config"]')) {
   try {
-    const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    const base = document.querySelector('meta[name="webui-base"]')?.getAttribute('content') || '';
+    const safeBase = /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(base) ? base : '';
+    const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + safeBase + '/ws');
     const pending = [];
     socket.onmessage = event => pending.push(event);
     window.__webuiBridge = { socket, pending };

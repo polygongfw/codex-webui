@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isSensitivePath, isWindowsUnsafePath, realPath } from "./security-paths.js";
 
 export const LOCAL_IMAGE_MAX_BYTES = 25 * 1024 * 1024;
 
@@ -15,14 +16,16 @@ const IMAGE_TYPES = new Map([
 ]);
 
 function inside(candidate, root) {
-  return candidate === root || candidate.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+  const a = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const b = process.platform === "win32" ? root.toLowerCase() : root;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : `${b}${sep}`);
 }
 
 function canonicalRoots(roots) {
   const result = [];
   for (const root of roots || []) {
     try {
-      const canonical = realpathSync(resolve(root));
+      const canonical = realPath(resolve(root));
       if (!result.includes(canonical)) result.push(canonical);
     } catch { /* Ignore unavailable roots. */ }
   }
@@ -42,17 +45,20 @@ export function resolveLocalImage(input, {
   cwd = process.cwd(),
   home = process.env.HOME || process.cwd(),
   allowedRoots = [home],
+  allowTempRoots = [],
   maxBytes = LOCAL_IMAGE_MAX_BYTES,
 } = {}) {
   const expanded = expandImagePath(input, home);
+  if (isWindowsUnsafePath(expanded)) throw new Error("Invalid image path");
   const candidate = resolve(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
   const roots = canonicalRoots(allowedRoots);
   if (!roots.length) throw new Error("No image roots are available");
 
   const metadata = lstatSync(candidate);
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error("Image not found");
-  const path = realpathSync(candidate);
+  const path = realPath(candidate);
   if (!roots.some(root => inside(path, root))) throw new Error("Image is outside allowed roots");
+  if (isSensitivePath(path, { allowTempRoots })) throw new Error("Image access denied");
 
   const contentType = IMAGE_TYPES.get(extname(path).toLowerCase());
   if (!contentType) throw new Error("Unsupported image type");

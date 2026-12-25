@@ -36,7 +36,11 @@ const PUBLIC_ASSETS = new Set([
   "/assets/codex-motion/run-command.json",
 ]);
 
-const inside = (path, root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+const inside = (path, root) => {
+  const a = process.platform === "win32" ? path.toLowerCase() : path;
+  const b = process.platform === "win32" ? root.toLowerCase() : root;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
+};
 
 function safeEqual(left, right) {
   const a = Buffer.from(left);

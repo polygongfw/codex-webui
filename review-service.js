@@ -1,7 +1,12 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { resolve, sep } from "node:path";
+import { isSensitivePath, isWindowsUnsafePath, realPath } from "./security-paths.js";
 
-const inside = (path, root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+const inside = (path, root) => {
+  const a = process.platform === "win32" ? path.toLowerCase() : path;
+  const b = process.platform === "win32" ? root.toLowerCase() : root;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
+};
 
 function runGit(cwd, args, input) {
   const result = Bun.spawnSync(["git", ...args], {
@@ -33,12 +38,25 @@ function parsedDiffPaths(cwd, diff) {
   return paths;
 }
 
-function validateReviewDiffPaths(root, paths) {
+function validateReviewDiffPaths(root, paths, allowTempRoots = []) {
   for (const path of paths) {
-    const parts = path.split(/[\\/]/);
-    if (!path || path.startsWith("/") || parts.includes("..")) throw new Error("Review diff contains an unsafe path");
-    const first = parts[0];
-    if (first === ".git" || first.startsWith(".git") || first === "node_modules" || first === ".env" || first.startsWith(".env.")) {
+    if (!path || isWindowsUnsafePath(path) || path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
+      throw new Error("Review diff contains an unsafe path");
+    }
+    const parts = path.split(/[\\/]+/).filter(Boolean);
+    if (!parts.length || parts.includes("..")) throw new Error("Review diff contains an unsafe path");
+    for (const part of parts) {
+      const low = part.toLowerCase();
+      if (
+        low === ".git" || low.startsWith(".git") ||
+        low === "node_modules" ||
+        low === ".env" || low.startsWith(".env.") ||
+        part.endsWith(".") || part.endsWith(" ")
+      ) {
+        throw new Error(`Review diff targets a protected or sensitive path: ${path}`);
+      }
+    }
+    if (isSensitivePath(resolve(root, path), { allowTempRoots })) {
       throw new Error(`Review diff targets a protected or sensitive path: ${path}`);
     }
     let current = root;
@@ -51,22 +69,23 @@ function validateReviewDiffPaths(root, paths) {
   }
 }
 
-export async function applyReviewPatch({ cwd, diff, action }, allowedRoots) {
+export async function applyReviewPatch({ cwd, diff, action }, allowedRoots, { allowTempRoots = [] } = {}) {
   if (action !== "undo" && action !== "reapply") throw new Error("Unsupported review action");
   if (typeof diff !== "string" || !diff.trim()) throw new Error("Missing unified diff");
   validateReviewDiffShape(diff);
-  const directory = realpathSync(resolve(cwd));
+  const directory = realPath(resolve(cwd));
   const roots = allowedRoots.map(root => {
-    try { return realpathSync(resolve(root)); } catch { return resolve(root); }
+    try { return realPath(resolve(root)); } catch { return resolve(root); }
   });
   if (!roots.some(root => inside(directory, root))) throw new Error("outside allowed roots");
   let root;
   try { root = runGit(directory, ["rev-parse", "--show-toplevel"]); }
   catch { throw new Error("Directory is not inside a Git repository"); }
-  const canonicalRoot = realpathSync(root);
-  if (directory !== canonicalRoot) throw new Error("Review patch cwd must be the Git repository root");
+  const canonicalRoot = realPath(root);
+  const samePath = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (!samePath(directory, canonicalRoot)) throw new Error("Review patch cwd must be the Git repository root");
   if (!roots.some(allowed => inside(canonicalRoot, allowed))) throw new Error("Git repository outside allowed roots");
-  validateReviewDiffPaths(canonicalRoot, parsedDiffPaths(canonicalRoot, diff));
+  validateReviewDiffPaths(canonicalRoot, parsedDiffPaths(canonicalRoot, diff), allowTempRoots);
   const args = ["apply", "--whitespace=nowarn"];
   if (action === "undo") args.push("--reverse");
   runGit(canonicalRoot, [...args, "--check"], diff);

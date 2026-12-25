@@ -7,7 +7,7 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => (
 }[char]));
 
 const stash = (store, html) => {
-  const token = `\u0000CODEX${store.length}\u0000`;
+  const token = `\uE000CODEX${store.length}\uE001`;
   store.push(html);
   return token;
 };
@@ -74,16 +74,22 @@ export function isImageReference(value = "") {
   return IMAGE_EXTENSION.test(reference?.path || source);
 }
 
+function webuiBasePath() {
+  if (typeof document === "undefined") return "";
+  const value = document.querySelector('meta[name="webui-base"]')?.getAttribute("content") || "";
+  return /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(value) ? value : "";
+}
+
 export function localImageUrl(path, cwd = "") {
   const query = new URLSearchParams({ path: String(path || "") });
   if (cwd) query.set("cwd", String(cwd));
-  return `/api/images/local?${query}`;
+  return `${webuiBasePath()}/api/images/local?${query}`;
 }
 
 export function localDownloadUrl(path, cwd = "") {
   const query = new URLSearchParams({ path: String(path || "") });
   if (cwd) query.set("cwd", String(cwd));
-  return `/api/files/download?${query}`;
+  return `${webuiBasePath()}/api/files/download?${query}`;
 }
 
 function imageSource(source, cwd = "", explicit = false) {
@@ -261,14 +267,38 @@ function padCjkEmphasis(source = "") {
   });
 }
 
-function sanitizeHtml(html) {
-  if (typeof window !== "undefined" && globalThis.DOMPurify) {
-    return globalThis.DOMPurify.sanitize(html, { ADD_ATTR: ["target", "rel"], FORBID_TAGS: ["style", "script", "iframe", "object", "embed"] });
+const SANITIZE_OPTIONS = {
+  ADD_ATTR: ["target", "rel"],
+  FORBID_TAGS: ["style", "script", "iframe", "object", "embed", "form", "input", "button", "textarea", "select", "base", "meta", "link", "svg", "math"],
+};
+
+let cachedPurify = null;
+function getDomPurify() {
+  if (cachedPurify) return cachedPurify;
+  if (typeof createDOMPurify?.sanitize === "function") {
+    cachedPurify = createDOMPurify;
+    return cachedPurify;
   }
+  if (typeof window !== "undefined") {
+    if (typeof createDOMPurify === "function") {
+      cachedPurify = createDOMPurify(window);
+      return cachedPurify;
+    }
+    if (typeof globalThis.DOMPurify?.sanitize === "function") {
+      cachedPurify = globalThis.DOMPurify;
+      return cachedPurify;
+    }
+  }
+  return null;
+}
+
+function sanitizeHtml(html) {
+  const purify = getDomPurify();
+  if (purify) return purify.sanitize(html, SANITIZE_OPTIONS);
   return html
-    .replace(/<(script|style|iframe|object|embed)\b[\s\S]*?<\/\1>/gi, (value) => escapeHtml(value))
-    .replace(/\s(?:on\w+|style)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/(?:href|src)\s*=\s*(["'])\s*javascript:[\s\S]*?\1/gi, "href=\"#\"");
+    .replace(/<(script|style|iframe|object|embed|form|base|meta|link|svg|math)\b[\s\S]*?(?:<\/\1>|\/?>)/gi, "")
+    .replace(/(?:[\s/])(?:on\w+|style|srcdoc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, " ")
+    .replace(/(?:href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data):[\s\S]*?\1/gi, 'href="#"');
 }
 
 export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
@@ -279,13 +309,15 @@ export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
   let html = marked.parse(text, { async: false });
   const localLinks = protectLocalProtocolLinks(html);
   html = localLinks.restore(sanitizeHtml(localLinks.html)).replace(/javascript\s*:/gi, "");
-  html = html.replace(/\u0000CODEX(\d+)\u0000/g, (_, index) => protectedBlocks[Number(index)] || "");
+  html = html.replace(/\uE000CODEX(\d+)\uE001/g, (_, index) => protectedBlocks[Number(index)] || "");
   return stripCjkSentinels(renderLinks(renderImages(html, cwd), cwd));
 }
 
 export function renderFileMarkdown(source) {
   const html = marked.parse(source, { async: false, gfm: true, breaks: false });
-  return createDOMPurify.sanitize(html, {
+  const purify = getDomPurify();
+  if (!purify) return escapeHtml(String(source || ""));
+  return purify.sanitize(html, {
     ALLOWED_TAGS: ["a", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul"],
     ALLOWED_ATTR: ["href", "title", "start"],
     ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:)/i,

@@ -1,10 +1,13 @@
 import { readdir, realpath } from 'node:fs/promises';
 import { basename, relative, resolve, sep } from 'node:path';
+import { isSensitiveBasename, isSensitivePath, realPath } from './security-paths.js';
 
 const skippedDirectories = new Set(['.git', '.hg', '.svn', 'node_modules', '.next', 'dist', 'build', 'coverage', '.cache', '.turbo', 'vendor']);
 
 function isInside(path, root) {
-  return path === root || path.startsWith(root + sep);
+  const a = process.platform === 'win32' ? path.toLowerCase() : path;
+  const b = process.platform === 'win32' ? root.toLowerCase() : root;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
 }
 
 export async function searchWorkspaceFiles(root, query, options = {}) {
@@ -12,9 +15,10 @@ export async function searchWorkspaceFiles(root, query, options = {}) {
   const limit = Math.max(1, Math.min(options.limit || 30, 100));
   const needle = String(query || '').trim().toLowerCase();
   if (!needle) return [];
-  const workspace = await realpath(resolve(root));
-  const boundaries = await Promise.all(allowedRoots.map(path => realpath(resolve(path))));
+  const workspace = realPath(resolve(root));
+  const boundaries = allowedRoots.map(path => realPath(resolve(path)));
   if (boundaries.length && !boundaries.some(boundary => isInside(workspace, boundary))) throw new Error('Workspace path is outside allowed roots');
+  if (isSensitivePath(workspace, { allowTempRoots: options.allowTempRoots || [] })) throw new Error('Workspace path is restricted');
 
   const matches = [];
   const queue = [workspace];
@@ -32,10 +36,10 @@ export async function searchWorkspaceFiles(root, query, options = {}) {
       if (!isInside(fullPath, workspace)) continue;
       const relativePath = relative(workspace, fullPath).split(sep).join('/');
       if (entry.isDirectory()) {
-        if (entry.name.startsWith('.') || skippedDirectories.has(entry.name)) continue;
+        if (entry.name.startsWith('.') || skippedDirectories.has(entry.name) || isSensitivePath(fullPath, { allowTempRoots: options.allowTempRoots || [] })) continue;
         queue.push(fullPath);
         if (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle)) matches.push({ path: relativePath, kind: 'folder' });
-      } else if (entry.isFile() && (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle))) {
+      } else if (entry.isFile() && !isSensitiveBasename(entry.name) && (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle))) {
         matches.push({ path: relativePath, kind: 'file' });
       }
     }
