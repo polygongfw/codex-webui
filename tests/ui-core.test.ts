@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_TURN_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, createTurnWindow, filterAppModels, getComposerAutocomplete, resolveComposerPlaceholder, selectModelState } from "../public/ui-core.js";
+import { DEFAULT_TURN_PAGE_SIZE, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, createTurnWindow, filterAppModels, filterModelsByQuery, getComposerAutocomplete, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState, selectModelState } from "../public/ui-core.js";
 
 describe("conversation turn window", () => {
   test("uses a small default page for fast first paint", () => {
@@ -95,5 +95,129 @@ describe("composer autocomplete", () => {
   test("adds a trailing space when completing at the end", () => {
     const slash = getComposerAutocomplete("/plan", 5)!;
     expect(applyComposerSuggestion("/plan", slash, "/plan")).toEqual({ text: "/plan ", cursor: 6 });
+  });
+});
+
+describe("thread list pagination and cross-platform paths", () => {
+  test("uses the app-server maximum page size", () => {
+    expect(THREAD_LIST_PAGE_SIZE).toBe(100);
+  });
+
+  test("extracts basenames for both POSIX and Windows paths", () => {
+    expect(pathBasename("D:\\projects\\codex-webui")).toBe("codex-webui");
+    expect(pathBasename("D:\\sample_git\\")).toBe("sample_git");
+    expect(pathBasename("D:\\")).toBe("D:\\");
+    expect(pathBasename("/Users/dev/project/")).toBe("project");
+    expect(pathBasename("D:/mixed/path\\leaf")).toBe("leaf");
+  });
+
+  test("normalizes path keys consistently across Windows separators and casing", () => {
+    expect(normalizePathKey("D:\\sample_git\\")).toBe("d:/sample_git");
+    expect(normalizePathKey("d:/Sample_Git")).toBe("d:/sample_git");
+    expect(normalizePathKey("D:\\")).toBe("d:/");
+    expect(normalizePathKey("/Users/Dev/Project/")).toBe("/Users/Dev/Project");
+    expect(normalizePathKey("/")).toBe("/");
+  });
+
+  test("merges thread pages without losing older entries and replaces on full sweep", () => {
+    const existing = [
+      { id: "a", name: "Old A", recencyAt: 100 },
+      { id: "b", name: "Old B", recencyAt: 50 },
+      { id: "c", name: "Older C", recencyAt: 10 },
+    ];
+    const incoming = [
+      { id: "d", name: "New D", recencyAt: 200 },
+      { id: "a", name: "Updated A", recencyAt: 150 },
+    ];
+    const merged = mergeThreadLists(existing, incoming, { replace: false });
+    expect(merged.map(t => t.id)).toEqual(["d", "a", "b", "c"]);
+    expect(merged.find(t => t.id === "a")?.name).toBe("Updated A");
+
+    const replaced = mergeThreadLists(existing, incoming, { replace: true });
+    expect(replaced.map(t => t.id)).toEqual(["d", "a"]);
+  });
+
+  test("recognizes unsupported parameter errors for graceful fallback", () => {
+    expect(isUnsupportedParamError(new Error("unknown field `useStateDbOnly`"))).toBe(true);
+    expect(isUnsupportedParamError(new Error("Invalid params: unexpected field"))).toBe(true);
+    expect(isUnsupportedParamError(new Error("network timeout"))).toBe(false);
+  });
+});
+
+describe("model display, sync, and composer mentions", () => {
+  const catalog = [
+    { model: "openai/gpt-5.6-sol", displayName: "GPT-GPT-5.6 Sol (OpenAI 官方)", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
+    { model: "openxlab/deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash (OpenXLab)", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }, { reasoningEffort: "max" }] },
+    { model: "tme/deepseek-v4.1-flash", displayName: "DeepSeek-V4.1-Flash (TME)", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "max" }] },
+    { model: "tme/glm-5.3", displayName: "GLM-5.3 (TME)", defaultReasoningEffort: "none", supportedReasoningEfforts: [] },
+  ];
+
+  test("deduplicates repeated GPT- prefixes without dropping provider labels", () => {
+    expect(normalizeModelDisplay("GPT-GPT-5.6 Sol (OpenAI 官方)", false)).toBe("GPT-5.6 Sol (OpenAI 官方)");
+    expect(normalizeModelDisplay("GPT-GPT-5.6 Sol (OpenAI 官方)", true)).toBe("5.6 Sol (OpenAI 官方)");
+    expect(normalizeModelDisplay("DeepSeek-V4.1-Flash (TME)", true)).toBe("DeepSeek-V4.1-Flash (TME)");
+    expect(modelProviderOf("tme/glm-5.3")).toBe("tme");
+    expect(modelProviderOf("o3")).toBe("");
+  });
+
+  test("prefers active thread model and effort over saved preferences", () => {
+    const resolved = resolveEffectiveModelState({
+      models: catalog,
+      activeThread: { id: "t1", model: "tme/deepseek-v4.1-flash", reasoningEffort: "max" },
+      savedModel: "openai/gpt-5.6-sol",
+      savedEffortFor: () => "low",
+      configDefaultModel: "openxlab/deepseek-v4.1-flash",
+      configDefaultEffort: "max",
+    });
+    expect(resolved.model).toBe("tme/deepseek-v4.1-flash");
+    expect(resolved.effort).toBe("max");
+    expect(resolved.hasEffortOptions).toBe(true);
+    expect(resolved.missingFromCatalog).toBe(false);
+  });
+
+  test("falls back to config.toml defaults on new chat before catalog isDefault", () => {
+    const resolved = resolveEffectiveModelState({
+      models: catalog,
+      activeThread: null,
+      savedModel: "",
+      configDefaultModel: "openxlab/deepseek-v4.1-flash",
+      configDefaultEffort: "max",
+    });
+    expect(resolved.model).toBe("openxlab/deepseek-v4.1-flash");
+    expect(resolved.effort).toBe("max");
+  });
+
+  test("does not fabricate medium effort for models with empty supportedReasoningEfforts", () => {
+    const resolved = resolveEffectiveModelState({
+      models: catalog,
+      activeThread: { id: "t2", model: "tme/glm-5.3", reasoningEffort: "none" },
+    });
+    expect(resolved.model).toBe("tme/glm-5.3");
+    expect(resolved.hasEffortOptions).toBe(false);
+    expect(resolved.efforts).toEqual([]);
+    expect(resolved.effort).toBe("none");
+  });
+
+  test("keeps removed thread model visible and flagged as missing from catalog", () => {
+    const resolved = resolveEffectiveModelState({
+      models: catalog,
+      activeThread: { id: "t3", model: "legacy/deleted-model", reasoningEffort: "high" },
+      savedModel: "openai/gpt-5.6-sol",
+    });
+    expect(resolved.model).toBe("legacy/deleted-model");
+    expect(resolved.effort).toBe("high");
+    expect(resolved.missingFromCatalog).toBe(true);
+  });
+
+  test("filters models across id, provider, displayName, and description", () => {
+    expect(filterModelsByQuery(catalog, "openxlab").map(m => m.model)).toEqual(["openxlab/deepseek-v4.1-flash"]);
+    expect(filterModelsByQuery(catalog, "glm").map(m => m.model)).toEqual(["tme/glm-5.3"]);
+    expect(filterModelsByQuery(catalog, "5.6").map(m => m.model)).toEqual(["openai/gpt-5.6-sol"]);
+  });
+
+  test("removes mention tokens cleanly when chips are dismissed", () => {
+    expect(removeMentionFromText("review @package.json please", "package.json")).toBe("review please");
+    expect(removeMentionFromText("@src/a.ts check this", "src/a.ts")).toBe("check this");
+    expect(removeMentionFromText("line1\n@src/a.ts\nline2", "src/a.ts")).toBe("line1\nline2");
   });
 });

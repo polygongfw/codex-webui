@@ -5,6 +5,11 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 
+const pathKey = value => {
+  const resolved = resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
 async function repository(cwd) {
   try {
     const path = await realpath(cwd);
@@ -72,37 +77,49 @@ export function createSidebarProjects(request, readRepo = repository) {
     const byPath = new Map();
     for (const project of projects) {
       for (const {path} of project.roots) {
-        const key = resolve(path);
+        const key = pathKey(path);
         if (!byPath.has(key)) byPath.set(key, project);
       }
     }
-    const worktrees = resolve(codexHome, 'worktrees') + sep;
+    const worktrees = pathKey(resolve(codexHome, 'worktrees')) + sep;
     const pending = new Set();
+    const resolvedByKey = new Map();
+    for (const project of projects) {
+      for (const {path} of project.roots) {
+        const key = pathKey(path);
+        if (!resolvedByKey.has(key)) resolvedByKey.set(key, resolve(path));
+      }
+    }
     const rows = threads.map(thread => {
-      const path = thread.cwd && resolve(thread.cwd);
+      const path = thread.cwd && pathKey(thread.cwd);
+      const rawPath = thread.cwd && resolve(thread.cwd);
       const projectless = thread.projectless || thread.workspaceKind === 'projectless';
       const project = byId.get(thread.projectId) || (!projectless && byPath.get(path));
       const lookup = !project && !projectless && path?.startsWith(worktrees);
-      if (lookup) pending.add(path);
+      if (lookup) {
+        pending.add(path);
+        resolvedByKey.set(path, rawPath);
+      }
       return {thread, path, project, lookup};
     });
     const candidates = [];
     if (pending.size) {
-      for (const path of byPath.keys()) pending.add(path);
-      const paths = [...pending];
+      for (const key of byPath.keys()) pending.add(key);
+      const keys = [...pending];
       const metadata = new Map();
       async function worker() {
-        while (paths.length) {
-          const path = paths.pop();
-          if (!cache.has(path) || cache.get(path).expires <= now) {
-            cache.set(path, {expires: now + 60000, value: readRepo(path)});
+        while (keys.length) {
+          const key = keys.pop();
+          const fsPath = resolvedByKey.get(key) || key;
+          if (!cache.has(key) || cache.get(key).expires <= now) {
+            cache.set(key, {expires: now + 60000, value: readRepo(fsPath)});
           }
-          metadata.set(path, await cache.get(path).value);
+          metadata.set(key, await cache.get(key).value);
         }
       }
       await Promise.all(Array.from({length: 4}, worker));
-      for (const [path, project] of byPath) {
-        candidates.push({project, git: metadata.get(path), managed: path.startsWith(worktrees)});
+      for (const [key, project] of byPath) {
+        candidates.push({project, git: metadata.get(key), managed: key.startsWith(worktrees)});
       }
       for (const row of rows) {
         if (!row.lookup) continue;

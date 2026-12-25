@@ -35,6 +35,10 @@ describe("WebUI i18n", () => {
     expect(translate("Choose project folder", "zh-CN")).toBe("选择项目文件夹");
     expect(translate("No side tasks", "zh-CN")).toBe("没有子任务");
     expect(translate("This task is currently running in another Codex app or CLI. Close it there, then try again.", "zh-CN")).toContain("另一个 Codex 应用或 CLI");
+    expect(translate("Show 142 more", "zh-CN")).toBe("显示更多（还有 142 条）");
+    expect(translate("Loading more chats…", "zh-CN")).toBe("正在加载更多对话…");
+    expect(translate("Retry loading earlier messages", "zh-CN")).toBe("加载失败，点击重试");
+    expect(translate("172 chats", "zh-CN")).toBe("172 个对话");
   });
 
   test("translates dynamic interface text without changing conversation content", async () => {

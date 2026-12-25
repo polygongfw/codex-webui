@@ -115,6 +115,20 @@ let connected = false;
 let shuttingDown = false;
 let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let httpClosed = false;
+let defaultModelConfig: { defaultModel: string | null; defaultEffort: string | null } = { defaultModel: null, defaultEffort: null };
+
+async function refreshDefaultModelConfig() {
+  try {
+    const result = await request("config/read", { includeLayers: false });
+    const cfg = result?.config;
+    defaultModelConfig = {
+      defaultModel: typeof cfg?.model === "string" && cfg.model.trim() ? cfg.model.trim() : null,
+      defaultEffort: typeof cfg?.model_reasoning_effort === "string" && cfg.model_reasoning_effort.trim() ? cfg.model_reasoning_effort.trim() : null,
+    };
+  } catch {
+    // Older app-server versions may not expose config/read.
+  }
+}
 const accountLoader = createAccountIdentityLoader(async (refresh) => {
   const account = await request("account/read", { refreshToken: refresh });
   return resolveAccountIdentity(account);
@@ -149,6 +163,7 @@ function startCodex() {
   child.stderr.on("data", (data) => console.error("[codex app-server]", String(data).trimEnd()));
   child.on("exit", (code, signal) => {
     connected = false;
+    defaultModelConfig = { defaultModel: null, defaultEffort: null };
     accountLoader.invalidate();
     reviewDiffs.clear();
     broadcast({ type: "bridge/status", status: "disconnected", code, signal });
@@ -207,6 +222,7 @@ async function initialize() {
   sendRaw({ method: "initialized", params: {} });
   if (typeof result?.codexHome === "string") codexSessionsRoot = resolve(result.codexHome, "sessions");
   sidebarProjects.invalidate();
+  await refreshDefaultModelConfig();
   connected = true;
   broadcast({ type: "bridge/status", status: "connected", info: result });
 }
@@ -442,6 +458,7 @@ const requestBasePath = (req: IncomingMessage) => {
   return typeof hdr === "string" && hdr === allowedBasePath ? allowedBasePath : "";
 };
 const clientConfig = { home: homeDir, defaultCwd, reviewRoot: reviewRoots[0], projectless };
+const currentClientConfig = () => ({ ...clientConfig, ...defaultModelConfig });
 const versionedAssets = new Set(["/style.css", "/app.bundle.js", "/auth-bootstrap.js", "/favicon.svg"]);
 const assetVersions = new Map<string, { stamp: string; version: string }>();
 
@@ -467,7 +484,7 @@ function sendShell(res: ServerResponse, authenticated: boolean, reqBase = "", te
   const baseMeta = reqBase ? `<meta name="webui-base" content="${reqBase}">` : "";
   const noTermMeta = terminalDisabled ? '<meta name="webui-no-terminal" content="1">' : "";
   const startup = (authenticated
-    ? `<meta name="webui-config" content="${encodeURIComponent(JSON.stringify(clientConfig))}">`
+    ? `<meta name="webui-config" content="${encodeURIComponent(JSON.stringify(currentClientConfig()))}">`
     : passwordSetupRequired() ? '<meta name="webui-setup">' : "") + baseMeta + noTermMeta;
   const styles = authenticated ? '<link rel="stylesheet" href="/vendor/katex/katex.min.css"><link rel="stylesheet" href="/vendor/xterm/xterm.css">' : "";
   const html = readFileSync(file, "utf8")
@@ -625,8 +642,9 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/api/config") {
+    if (url.searchParams.get("refresh") === "1" && connected) await refreshDefaultModelConfig();
     res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-    res.end(JSON.stringify(clientConfig));
+    res.end(JSON.stringify(currentClientConfig()));
     return;
   }
   if (url.pathname === "/api/workspace/context") {

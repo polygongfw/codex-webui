@@ -1,4 +1,54 @@
 export const DEFAULT_TURN_PAGE_SIZE = 5;
+export const THREAD_LIST_PAGE_SIZE = 100;
+export const MAX_THREAD_LIST_PAGES = 100;
+export const DEFAULT_PROJECT_THREAD_LIMIT = 20;
+export const PROJECT_THREAD_NO_COLLAPSE_LIMIT = 25;
+export const PROJECT_THREAD_PAGE_STEP = 50;
+
+export function pathBasename(input = "") {
+  const raw = String(input || "").trim();
+  if (!raw) return "";
+  const cleaned = raw.replace(/[\\/]+$/, "");
+  if (!cleaned) return raw.includes("\\") ? "\\" : "/";
+  if (/^[A-Za-z]:$/.test(cleaned)) return `${cleaned}\\`;
+  const parts = cleaned.split(/[\\/]+/).filter(Boolean);
+  return parts.at(-1) || cleaned;
+}
+
+export function normalizePathKey(input = "") {
+  const raw = String(input || "").trim();
+  if (!raw) return "";
+  let normalized = raw.replace(/\\/g, "/");
+  if (/^[A-Za-z]:\/?$/.test(normalized)) return `${normalized[0].toLowerCase()}:/`;
+  if (normalized === "/") return "/";
+  normalized = normalized.replace(/\/+$/, "");
+  if (/^[A-Za-z]:\//.test(normalized)) return normalized.toLowerCase();
+  return normalized;
+}
+
+export function mergeThreadLists(existing = [], incoming = [], { replace = false } = {}) {
+  const base = replace ? [] : (Array.isArray(existing) ? existing : []);
+  const byId = new Map();
+  for (const thread of base) {
+    if (thread?.id != null) byId.set(String(thread.id), thread);
+  }
+  for (const thread of Array.isArray(incoming) ? incoming : []) {
+    if (thread?.id == null) continue;
+    const id = String(thread.id);
+    const previous = byId.get(id);
+    byId.set(id, previous ? { ...previous, ...thread } : thread);
+  }
+  return [...byId.values()].sort((a, b) => {
+    const recencyA = Number(a.recencyAt ?? a.updatedAt ?? a.createdAt) || 0;
+    const recencyB = Number(b.recencyAt ?? b.updatedAt ?? b.createdAt) || 0;
+    return recencyB - recencyA;
+  });
+}
+
+export function isUnsupportedParamError(error) {
+  const message = String(error?.message || error || "");
+  return /unknown (?:field|parameter|argument)|unrecognized|invalid params|unexpected field/i.test(message);
+}
 
 export function createLatestRequestGate() {
   let generation = 0;
@@ -31,6 +81,109 @@ export function selectModelState(models, requestedModel) {
 
 export function filterAppModels(models) {
   return Array.isArray(models) ? [...models] : [];
+}
+
+export function normalizeModelDisplay(rawName, stripPrefix = false) {
+  const value = String(rawName || "").trim().replace(/^(?:GPT-){2,}/i, "GPT-");
+  if (!value) return "";
+  if (!stripPrefix) return value;
+  return value.replace(/^GPT-/i, "").trim() || value;
+}
+
+export function modelProviderOf(modelId = "") {
+  const raw = String(modelId || "").trim();
+  const slash = raw.indexOf("/");
+  return slash > 0 ? raw.slice(0, slash) : "";
+}
+
+export function modelSupportedEfforts(model) {
+  const list = Array.isArray(model?.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [];
+  return list.map((item) => (typeof item === "string" ? item : item?.reasoningEffort)).filter(Boolean);
+}
+
+export function resolveEffectiveModelState({
+  models = [],
+  activeThread = null,
+  savedModel = "",
+  savedEffortFor = () => "",
+  configDefaultModel = "",
+  configDefaultEffort = "",
+} = {}) {
+  const catalog = Array.isArray(models) ? models : [];
+  const find = (id) => (id ? catalog.find((item) => item.model === id) || null : null);
+  const threadModelId = typeof activeThread?.model === "string" ? activeThread.model.trim() : "";
+  const threadEffort = typeof activeThread?.reasoningEffort === "string" ? activeThread.reasoningEffort.trim() : "";
+  const useThread = Boolean(threadModelId);
+
+  let modelId = "";
+  let selected = null;
+  if (useThread) {
+    modelId = threadModelId;
+    selected = find(threadModelId);
+  } else {
+    selected = find(savedModel) || find(configDefaultModel) || catalog.find((item) => item.isDefault) || catalog[0] || null;
+    modelId = selected?.model || savedModel || configDefaultModel || "";
+  }
+
+  const missingFromCatalog = Boolean(modelId && catalog.length && !selected);
+  const hasExplicitEffortsArray = Array.isArray(selected?.supportedReasoningEfforts);
+  const efforts = modelSupportedEfforts(selected);
+  const hasEffortOptions = selected ? efforts.length > 0 : Boolean(threadEffort);
+  const savedEffort = modelId ? (savedEffortFor(modelId) || "") : "";
+
+  let effort = "";
+  if (selected && hasEffortOptions) {
+    const candidates = useThread
+      ? [threadEffort, savedEffort, selected.defaultReasoningEffort, efforts[0]]
+      : [savedEffort, modelId === configDefaultModel ? configDefaultEffort : "", selected.defaultReasoningEffort, efforts[0]];
+    effort = candidates.find((value) => value && efforts.includes(value)) || efforts[0];
+  } else if (selected && hasExplicitEffortsArray) {
+    effort = selected.defaultReasoningEffort || threadEffort || "none";
+  } else if (useThread) {
+    effort = threadEffort || savedEffort || "";
+  } else if (modelId && modelId === configDefaultModel) {
+    effort = savedEffort || configDefaultEffort || "";
+  } else {
+    effort = savedEffort || "";
+  }
+
+  return {
+    model: modelId,
+    entry: selected,
+    effort,
+    efforts,
+    hasEffortOptions,
+    missingFromCatalog,
+  };
+}
+
+export function filterModelsByQuery(models = [], query = "") {
+  const catalog = Array.isArray(models) ? models : [];
+  const needle = String(query || "").trim().toLowerCase();
+  if (!needle) return catalog;
+  return catalog.filter((item) => {
+    const haystack = [item?.model, item?.displayName, item?.description, modelProviderOf(item?.model)]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(needle);
+  });
+}
+
+export function removeMentionFromText(text = "", tokenValue = "") {
+  const source = String(text || "");
+  const needle = String(tokenValue || "").trim();
+  if (!source || !needle) return source;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const soloLine = new RegExp(`(?:^|\\r?\\n)[ \\t]*@${escaped}[ \\t]*(?=\\r?\\n|$)`, "g");
+  const inline = new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "g");
+  return source
+    .replace(soloLine, (match, offset) => (offset === 0 ? "" : ""))
+    .replace(inline, (_match, prefix) => (prefix === "\n" ? "\n" : ""))
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/^[ \t]+|[ \t]+$/gm, (m, offset, whole) => (offset === 0 || whole[offset - 1] === "\n" ? "" : m))
+    .replace(/^\r?\n/, "")
+    .trimStart();
 }
 
 export function resolveComposerPlaceholder({
