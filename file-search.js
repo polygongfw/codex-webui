@@ -1,6 +1,6 @@
-import { readdir, realpath } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { basename, relative, resolve, sep } from 'node:path';
-import { isSensitiveBasename, isSensitivePath, realPath } from './security-paths.js';
+import { isSensitiveBasename, isSensitivePath, isWindowsUnsafePath, realPath, resolveAllowTempRoots } from './security-paths.js';
 
 const skippedDirectories = new Set(['.git', '.hg', '.svn', 'node_modules', '.next', 'dist', 'build', 'coverage', '.cache', '.turbo', 'vendor']);
 
@@ -13,18 +13,34 @@ function isInside(path, root) {
 export async function searchWorkspaceFiles(root, query, options = {}) {
   const allowedRoots = options.allowedRoots || [];
   const limit = Math.max(1, Math.min(options.limit || 30, 100));
-  const needle = String(query || '').trim().toLowerCase();
+  const needle = String(query || '').trim().slice(0, 256).toLowerCase();
   if (!needle) return [];
-  const workspace = realPath(resolve(root));
-  const boundaries = allowedRoots.map(path => realPath(resolve(path)));
+  const rawRoot = String(root || '');
+  if (isWindowsUnsafePath(rawRoot)) throw new Error('Workspace path is outside allowed roots');
+  const resolvedRoot = resolve(rawRoot);
+  const lexicalBoundaries = allowedRoots.map(path => resolve(path));
+  const boundaries = [];
+  for (const path of lexicalBoundaries) {
+    try {
+      const canon = realPath(path);
+      if (!boundaries.includes(canon)) boundaries.push(canon);
+    } catch { /* Ignore unavailable roots individually. */ }
+  }
+  if (allowedRoots.length && !boundaries.length) throw new Error('Workspace path is outside allowed roots');
+  if (lexicalBoundaries.length && !lexicalBoundaries.some(boundary => isInside(resolvedRoot, boundary)) && !boundaries.some(boundary => isInside(resolvedRoot, boundary))) {
+    throw new Error('Workspace path is outside allowed roots');
+  }
+  const workspace = realPath(resolvedRoot);
   if (boundaries.length && !boundaries.some(boundary => isInside(workspace, boundary))) throw new Error('Workspace path is outside allowed roots');
-  if (isSensitivePath(workspace, { allowTempRoots: options.allowTempRoots || [] })) throw new Error('Workspace path is restricted');
+  const canonicalAllowTempRoots = resolveAllowTempRoots(options.allowTempRoots || []);
+  if (isSensitivePath(workspace, { canonicalAllowTempRoots })) throw new Error('Workspace path is restricted');
 
   const matches = [];
   const queue = [workspace];
+  let head = 0;
   let visited = 0;
-  while (queue.length && visited < 5000) {
-    const directory = queue.shift();
+  while (head < queue.length && visited < 5000) {
+    const directory = queue[head++];
     let entries;
     try { entries = await readdir(directory, { withFileTypes: true }); }
     catch { continue; }
@@ -36,7 +52,7 @@ export async function searchWorkspaceFiles(root, query, options = {}) {
       if (!isInside(fullPath, workspace)) continue;
       const relativePath = relative(workspace, fullPath).split(sep).join('/');
       if (entry.isDirectory()) {
-        if (entry.name.startsWith('.') || skippedDirectories.has(entry.name) || isSensitivePath(fullPath, { allowTempRoots: options.allowTempRoots || [] })) continue;
+        if (entry.name.startsWith('.') || skippedDirectories.has(entry.name) || isSensitivePath(fullPath, { canonicalAllowTempRoots })) continue;
         queue.push(fullPath);
         if (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle)) matches.push({ path: relativePath, kind: 'folder' });
       } else if (entry.isFile() && !isSensitiveBasename(entry.name) && (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle))) {

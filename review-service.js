@@ -1,6 +1,12 @@
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
 import { resolve, sep } from "node:path";
-import { isSensitivePath, isWindowsUnsafePath, realPath } from "./security-paths.js";
+import { isSensitivePath, isWindowsUnsafePath, realPath, resolveAllowTempRoots } from "./security-paths.js";
+
+const GIT_TIMEOUT_MS = 15_000;
+const GIT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i;
+const ALLOWED_ENV_EXAMPLES = new Set([".env.example", ".env.sample", ".env.template"]);
 
 const inside = (path, root) => {
   const a = process.platform === "win32" ? path.toLowerCase() : path;
@@ -9,25 +15,58 @@ const inside = (path, root) => {
 };
 
 function runGit(cwd, args, input) {
-  const result = Bun.spawnSync(["git", ...args], {
-    cwd,
-    stdin: input == null ? undefined : new TextEncoder().encode(input),
-    stdout: "pipe",
-    stderr: "pipe",
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn("git", args, { cwd, stdio: ["pipe", "pipe", "pipe"], shell: false });
+    let stdout = Buffer.alloc(0);
+    let stderr = Buffer.alloc(0);
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolvePromise(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(new Error(`git ${args.join(" ")} timed out`));
+    }, GIT_TIMEOUT_MS);
+    child.on("error", (err) => finish(err));
+    child.stdin.on("error", () => {});
+    child.stdout.on("data", (chunk) => {
+      outBytes += chunk.length;
+      if (outBytes > GIT_MAX_OUTPUT_BYTES) {
+        child.kill("SIGKILL");
+        finish(new Error(`git ${args.join(" ")} output exceeded limit`));
+        return;
+      }
+      stdout = Buffer.concat([stdout, chunk]);
+    });
+    child.stderr.on("data", (chunk) => {
+      errBytes += chunk.length;
+      if (errBytes <= 65536) stderr = Buffer.concat([stderr, chunk]);
+    });
+    child.on("close", (code) => {
+      if (code !== 0) finish(new Error(stderr.toString("utf8").trim() || `git ${args.join(" ")} failed`));
+      else finish(null, stdout.toString("utf8").trim());
+    });
+    if (input != null) child.stdin.end(input, "utf8");
+    else child.stdin.end();
   });
-  if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim() || `git ${args.join(" ")} failed`);
-  return result.stdout.toString().trim();
 }
 
 function validateReviewDiffShape(diff) {
-  const modes = [...diff.matchAll(/^(?:(?:new|old|deleted) file )?mode (\d+)$/gm), ...diff.matchAll(/^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/gm)].map(match => match[1]);
+  const normalized = diff.replace(/\r\n/g, "\n");
+  const modes = [...normalized.matchAll(/^(?:(?:new|old|deleted) file )?mode (\d+)$/gm), ...normalized.matchAll(/^index [0-9a-f]+\.\.[0-9a-f]+ (\d+)$/gm)].map(match => match[1]);
   if (modes.includes("120000")) throw new Error("Review diff may not create or modify symbolic links");
   if (modes.some(mode => mode !== "100644" && mode !== "100755")) throw new Error("Review diff contains an unsupported file mode");
-  if (/^(?:rename|copy) (?:from|to) /m.test(diff)) throw new Error("Review diff renames and copies are not supported");
+  if (/^(?:rename|copy) (?:from|to) /m.test(normalized)) throw new Error("Review diff renames and copies are not supported");
 }
 
-function parsedDiffPaths(cwd, diff) {
-  const output = runGit(cwd, ["apply", "--numstat", "-z"], diff);
+async function parsedDiffPaths(cwd, diff) {
+  const output = await runGit(cwd, ["apply", "--numstat", "-z"], diff);
   const paths = output.split("\0").filter(Boolean).map(record => {
     const first = record.indexOf("\t");
     const second = first < 0 ? -1 : record.indexOf("\t", first + 1);
@@ -39,6 +78,7 @@ function parsedDiffPaths(cwd, diff) {
 }
 
 function validateReviewDiffPaths(root, paths, allowTempRoots = []) {
+  const canonicalAllowTempRoots = resolveAllowTempRoots(allowTempRoots);
   for (const path of paths) {
     if (!path || isWindowsUnsafePath(path) || path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
       throw new Error("Review diff contains an unsafe path");
@@ -48,22 +88,37 @@ function validateReviewDiffPaths(root, paths, allowTempRoots = []) {
     for (const part of parts) {
       const low = part.toLowerCase();
       if (
-        low === ".git" || low.startsWith(".git") ||
+        low === ".git" || low === ".gitmodules" || low === ".git-credentials" || low === ".gitconfig" ||
         low === "node_modules" ||
-        low === ".env" || low.startsWith(".env.") ||
+        low === ".env" || (low.startsWith(".env.") && !ALLOWED_ENV_EXAMPLES.has(low)) ||
+        WINDOWS_RESERVED_RE.test(part) ||
         part.endsWith(".") || part.endsWith(" ")
       ) {
         throw new Error(`Review diff targets a protected or sensitive path: ${path}`);
       }
     }
-    if (isSensitivePath(resolve(root, path), { allowTempRoots })) {
+    if (isSensitivePath(resolve(root, path), { canonicalAllowTempRoots })) {
       throw new Error(`Review diff targets a protected or sensitive path: ${path}`);
     }
     let current = root;
     for (const part of parts) {
       current = resolve(current, part);
-      if (existsSync(current) && lstatSync(current).isSymbolicLink()) {
+      let stat;
+      try { stat = lstatSync(current); }
+      catch (err) {
+        if (err?.code === "ENOENT") continue;
+        throw err;
+      }
+      if (stat.isSymbolicLink()) {
         throw new Error(`Review diff may not modify a symbolic link: ${path}`);
+      }
+      if (process.platform === "win32") {
+        let canon = current;
+        try { canon = realPath(current); } catch {}
+        if (!inside(canon, root) || isSensitivePath(canon, { canonicalAllowTempRoots })) {
+          throw new Error(`Review diff targets a protected or sensitive path: ${path}`);
+        }
+        current = canon;
       }
     }
   }
@@ -73,22 +128,27 @@ export async function applyReviewPatch({ cwd, diff, action }, allowedRoots, { al
   if (action !== "undo" && action !== "reapply") throw new Error("Unsupported review action");
   if (typeof diff !== "string" || !diff.trim()) throw new Error("Missing unified diff");
   validateReviewDiffShape(diff);
+  if (isWindowsUnsafePath(String(cwd || ""))) throw new Error("outside allowed roots");
   const directory = realPath(resolve(cwd));
-  const roots = allowedRoots.map(root => {
-    try { return realPath(resolve(root)); } catch { return resolve(root); }
-  });
-  if (!roots.some(root => inside(directory, root))) throw new Error("outside allowed roots");
+  const roots = [];
+  for (const root of allowedRoots) {
+    try {
+      const canon = realPath(resolve(root));
+      if (!roots.includes(canon)) roots.push(canon);
+    } catch { /* Skip unavailable roots. */ }
+  }
+  if (!roots.length || !roots.some(root => inside(directory, root))) throw new Error("outside allowed roots");
   let root;
-  try { root = runGit(directory, ["rev-parse", "--show-toplevel"]); }
+  try { root = await runGit(directory, ["rev-parse", "--show-toplevel"]); }
   catch { throw new Error("Directory is not inside a Git repository"); }
   const canonicalRoot = realPath(root);
   const samePath = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
   if (!samePath(directory, canonicalRoot)) throw new Error("Review patch cwd must be the Git repository root");
   if (!roots.some(allowed => inside(canonicalRoot, allowed))) throw new Error("Git repository outside allowed roots");
-  validateReviewDiffPaths(canonicalRoot, parsedDiffPaths(canonicalRoot, diff), allowTempRoots);
+  validateReviewDiffPaths(canonicalRoot, await parsedDiffPaths(canonicalRoot, diff), allowTempRoots);
   const args = ["apply", "--whitespace=nowarn"];
   if (action === "undo") args.push("--reverse");
-  runGit(canonicalRoot, [...args, "--check"], diff);
-  runGit(canonicalRoot, args, diff);
+  await runGit(canonicalRoot, [...args, "--check"], diff);
+  await runGit(canonicalRoot, args, diff);
   return { ok: true, action, root: canonicalRoot };
 }

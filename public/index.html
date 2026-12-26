@@ -4,19 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 __STARTUP__
-<script>
-if (document.querySelector('meta[name="webui-config"]')) {
-  try {
-    const base = document.querySelector('meta[name="webui-base"]')?.getAttribute('content') || '';
-    const safeBase = /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(base) ? base : '';
-    const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + safeBase + '/ws');
-    const pending = [];
-    socket.onmessage = event => pending.push(event);
-    window.__webuiBridge = { socket, pending };
-  } catch {}
-}
-</script>
-<script>if(matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0)document.documentElement.classList.add('mobile-device')</script>
+<script src="/head-init.js"></script>
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#181818" media="(prefers-color-scheme: dark)">
 <title>Codex WebUI</title>
@@ -31,9 +19,9 @@ __STYLES__
     <span id="passwordCodexMark"></span>
     <h1 id="passwordTitle">Log in</h1>
     <label class="sr-only" for="passwordInput">Password</label>
-    <input id="passwordInput" type="password" placeholder="Password" autocomplete="current-password" required>
+    <input id="passwordInput" type="password" placeholder="Password" autocomplete="current-password" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-describedby="passwordError" required>
     <label class="sr-only" for="passwordConfirmInput">Confirm password</label>
-    <input id="passwordConfirmInput" type="password" placeholder="Confirm password" autocomplete="new-password" required hidden>
+    <input id="passwordConfirmInput" type="password" placeholder="Confirm password" autocomplete="new-password" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-describedby="passwordError" required hidden>
     <div class="password-error" id="passwordError" role="alert" hidden></div>
     <button id="passwordLoginButton" type="submit">Log in</button>
   </form>
@@ -45,23 +33,23 @@ __STYLES__
       <button class="sidebar-product" id="productModeButton" type="button" aria-label="Switch mode, current mode: Codex"><strong>Codex</strong><span class="icon-slot chevron" data-icon="chevronDown"></span></button>
       <button class="sidebar-toolbar-button" id="sidebarSearchButton" type="button" title="Search" aria-label="Search chats" aria-expanded="false" aria-controls="sidebarSearchPanel"><span class="icon-slot" data-icon="search"></span></button>
       <div class="sidebar-search-panel" id="sidebarSearchPanel" hidden>
-        <label class="sidebar-search-field"><span class="icon-slot" data-icon="search"></span><input id="threadSearch" type="search" placeholder="Search chats" aria-label="Search chats"></label>
+        <label class="sidebar-search-field"><span class="icon-slot" data-icon="search"></span><input id="threadSearch" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off" enterkeyhint="search"></label>
         <button class="sidebar-search-close" id="sidebarSearchClose" type="button" title="Close search" aria-label="Close search"><span class="icon-slot" data-icon="x"></span></button>
       </div>
     </div>
     <div class="thread-heading"><span id="threadTitle">New task</span><span id="threadPath"></span><span id="threadReadHint" class="read-hint" role="status" hidden><span class="sr-only">Loading conversation…</span></span></div>
     <div class="top-actions">
       <span id="bridgeStatus" class="bridge-status" role="status"></span>
-      <button class="icon-button" id="toggleBottomPanel" title="Toggle terminal panel" aria-controls="bottomPanel" aria-expanded="false" aria-pressed="false"><span class="icon-slot" data-icon="panelBottom"></span></button>
-      <button class="icon-button" id="toggleSummaryPanel" title="Toggle summary" aria-controls="summaryPanel" aria-expanded="false" aria-pressed="false"><span class="icon-slot" data-icon="info"></span></button>
-      <button class="icon-button" id="toggleSidePanel" title="Toggle side panel" aria-controls="sidePanel" aria-expanded="false" aria-pressed="false"><span class="icon-slot" data-icon="panelRight"></span></button>
+      <button class="icon-button" id="toggleBottomPanel" type="button" title="Toggle terminal panel" aria-label="Toggle terminal panel" aria-controls="bottomPanel" aria-expanded="false" aria-pressed="false"><span class="icon-slot" data-icon="panelBottom"></span></button>
+      <button class="icon-button" id="toggleSummaryPanel" type="button" title="Toggle summary" aria-label="Toggle summary" aria-controls="summaryPanel" aria-expanded="false" aria-pressed="false"><span class="icon-slot" data-icon="info"></span></button>
+      <button class="icon-button" id="toggleSidePanel" type="button" title="Toggle side panel" aria-label="Toggle side panel" aria-controls="sidePanel" aria-expanded="false" aria-pressed="false"><span class="icon-slot" data-icon="panelRight"></span></button>
     </div>
   </header>
 
   <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-top">
-      <button class="sidebar-row new-task" id="newTask"><span class="icon-slot" data-icon="plus"></span><span>New chat</span><kbd>⌘K</kbd></button>
+      <button class="sidebar-row new-task" id="newTask" type="button"><span class="icon-slot" data-icon="plus"></span><span>New chat</span><kbd>⌘K</kbd></button>
     </div>
     <div class="sidebar-scroll">
       <span id="projectName" hidden>codex-webui</span><span id="projectPath" hidden>~/projects/codex-webui</span>
@@ -146,17 +134,17 @@ __STYLES__
   <aside class="side-panel" id="sidePanel" hidden>
     <div class="side-panel-toolbar">
       <div class="side-panel-tabs" role="tablist" aria-label="Task side panel">
-        <button class="side-panel-tab active" id="newTab" type="button" role="tab" aria-selected="true" data-side-panel-tab="launcher">New tab</button>
-        <button class="side-panel-tab" id="reviewTab" type="button" role="tab" aria-selected="false" data-side-panel-tab="review" hidden>Review <span id="changeCount">0</span></button>
+        <button class="side-panel-tab active" id="newTab" type="button" role="tab" aria-selected="true" aria-controls="sidePanelLauncher" data-side-panel-tab="launcher">New tab</button>
+        <button class="side-panel-tab" id="reviewTab" type="button" role="tab" aria-selected="false" aria-controls="reviewPanelContent" data-side-panel-tab="review" hidden>Review <span id="changeCount">0</span></button>
         <button class="side-panel-tab" id="utilityTab" type="button" role="tab" aria-selected="false" data-side-panel-tab="utility" hidden></button>
       </div>
       <div class="side-panel-tools">
-        <button class="icon-button small" id="openSidePanelTab" type="button" title="Open side panel tab"><span class="icon-slot" data-icon="plus"></span></button>
-        <button class="icon-button small" title="Close panel" id="closeSidePanel" type="button"><span class="icon-slot" data-icon="x"></span></button>
+        <button class="icon-button small" id="openSidePanelTab" type="button" title="Open side panel tab" aria-label="Open side panel tab"><span class="icon-slot" data-icon="plus"></span></button>
+        <button class="icon-button small" title="Close panel" aria-label="Close panel" id="closeSidePanel" type="button"><span class="icon-slot" data-icon="x"></span></button>
       </div>
     </div>
     <span class="sr-only" id="sidePanelTitle">New tab</span>
-    <section class="side-panel-launcher" id="sidePanelLauncher" role="tabpanel">
+    <section class="side-panel-launcher" id="sidePanelLauncher" role="tabpanel" aria-labelledby="newTab">
       <div class="side-panel-launcher-list">
         <button class="side-panel-launcher-action" type="button" data-side-panel-action="review"><span class="icon-slot" data-icon="fileDiff"></span><span>Review</span></button>
         <button class="side-panel-launcher-action" type="button" data-side-panel-action="terminal"><span class="icon-slot" data-icon="terminal"></span><span>Terminal</span></button>
@@ -165,9 +153,9 @@ __STYLES__
         <button class="side-panel-launcher-action" type="button" data-side-panel-action="side-task"><span class="icon-slot" data-icon="messageSquare"></span><span>Side task</span></button>
       </div>
     </section>
-    <section class="review-panel-content" id="reviewPanelContent" role="tabpanel" hidden>
+    <section class="review-panel-content" id="reviewPanelContent" role="tabpanel" aria-labelledby="reviewTab" hidden>
       <div id="changesPanel">
-        <div class="change-summary"><span id="changeSummary">No changes yet</span><span class="review-stats" id="reviewStats"></span><button class="icon-button small" title="Toggle word wrap" id="reviewWrap"><span class="icon-slot" data-icon="wrapText"></span></button><button class="icon-button small" title="Collapse all diffs" id="reviewExpand"><span class="icon-slot" data-icon="chevronsUp"></span></button><button class="icon-button small" title="Switch to split diff" id="reviewMode"><span class="icon-slot" data-icon="columns2"></span></button><button class="icon-button small" title="Undo changes" id="reviewPatch"><span class="icon-slot" data-icon="undo"></span></button></div>
+        <div class="change-summary"><span id="changeSummary">No changes yet</span><span class="review-stats" id="reviewStats"></span><button class="icon-button small" type="button" title="Toggle word wrap" aria-label="Toggle word wrap" id="reviewWrap"><span class="icon-slot" data-icon="wrapText"></span></button><button class="icon-button small" type="button" title="Collapse all diffs" aria-label="Collapse all diffs" id="reviewExpand"><span class="icon-slot" data-icon="chevronsUp"></span></button><button class="icon-button small" type="button" title="Switch to split diff" aria-label="Switch to split diff" id="reviewMode"><span class="icon-slot" data-icon="columns2"></span></button><button class="icon-button small" type="button" title="Undo changes" aria-label="Undo changes" id="reviewPatch"><span class="icon-slot" data-icon="undo"></span></button></div>
         <div class="change-list" id="changeList"><div class="panel-empty">Changes made by Codex will appear here.</div></div>
       </div>
     </section>
@@ -181,7 +169,7 @@ __STYLES__
         <form class="browser-address-form" id="browserAddressForm">
           <span class="icon-slot" data-icon="globe" aria-hidden="true"></span>
           <label class="sr-only" for="browserUrl">Browser URL</label>
-          <input id="browserUrl" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="Enter URL" aria-describedby="browserStatusText">
+          <input id="browserUrl" type="text" inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false" enterkeyhint="go" placeholder="Enter URL" aria-describedby="browserStatusText">
           <button class="browser-go" type="submit" title="Go to URL" aria-label="Go to URL"><span class="icon-slot" data-icon="arrowUp"></span></button>
         </form>
         <a class="icon-button small browser-external" id="browserOpenExternal" title="Open in new tab" aria-label="Open in new tab" target="_blank" rel="noopener noreferrer" hidden><span class="icon-slot" data-icon="monitor"></span></a>
@@ -191,7 +179,7 @@ __STYLES__
       </div>
       <div class="browser-frame-shell" id="browserFrameShell">
         <div class="browser-empty" id="browserEmpty"><span class="icon-slot" data-icon="globe"></span><strong>Enter a URL to browse</strong><span>Pages stay in their original site context. Some sites do not allow embedding.</span></div>
-        <iframe id="browserFrame" title="Embedded browser page" loading="eager" referrerpolicy="no-referrer-when-downgrade" sandbox="allow-downloads allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-presentation allow-scripts" hidden></iframe>
+        <iframe id="browserFrame" title="Embedded browser page" loading="eager" referrerpolicy="no-referrer" sandbox="allow-downloads allow-forms allow-popups allow-presentation allow-scripts" hidden></iframe>
         <div class="browser-loading" id="browserLoading" hidden><span class="icon-slot" data-icon="loaderCircle"></span><span>Loading page…</span></div>
       </div>
       <div class="browser-notice" id="browserNotice" role="alert" hidden>
@@ -212,7 +200,7 @@ __STYLES__
     </section>
   </aside>
   <aside class="summary-panel" id="summaryPanel" hidden>
-    <div class="summary-panel-toolbar"><strong>Summary</strong><button class="icon-button small" title="Close summary" id="closeSummaryPanel" type="button"><span class="icon-slot" data-icon="x"></span></button></div>
+    <div class="summary-panel-toolbar"><strong>Summary</strong><button class="icon-button small" title="Close summary" aria-label="Close summary" id="closeSummaryPanel" type="button"><span class="icon-slot" data-icon="x"></span></button></div>
     <div class="summary-panel-scroll">
       <section class="summary-section">
         <h2 class="summary-section-title">Environment</h2>
@@ -242,7 +230,7 @@ __STYLES__
     </div>
   </aside>
   <section class="bottom-panel" id="bottomPanel" aria-label="Bottom panel" hidden>
-    <div class="bottom-panel-tabs"><button class="bottom-panel-tab active" id="bottomPanelTab" type="button">New tab</button><button class="icon-button small" id="closeBottomPanel" type="button" title="Close bottom panel"><span class="icon-slot" data-icon="x"></span></button></div>
+    <div class="bottom-panel-tabs"><button class="bottom-panel-tab active" id="bottomPanelTab" type="button">New tab</button><button class="icon-button small" id="closeBottomPanel" type="button" title="Close bottom panel" aria-label="Close bottom panel"><span class="icon-slot" data-icon="x"></span></button></div>
     <div class="bottom-panel-launcher" id="bottomPanelLauncher"><button type="button" data-bottom-panel-action="terminal"><span class="icon-slot" data-icon="terminal"></span><span>Terminal</span></button><button type="button" data-bottom-panel-action="browser"><span class="icon-slot" data-icon="globe"></span><span>Browser</span></button><button type="button" data-bottom-panel-action="files"><span class="icon-slot" data-icon="folderOpen"></span><span>Files</span></button></div>
     <div class="terminal-host" id="terminalHost" data-connected="false" hidden></div>
     <div class="bottom-panel-utility" id="bottomPanelUtility" hidden><span class="icon-slot" id="bottomPanelIcon"></span><div><h2 id="bottomPanelUtilityTitle"></h2><p id="bottomPanelDescription"></p></div><button id="bottomPanelAction" type="button" hidden></button></div>
@@ -252,7 +240,7 @@ __STYLES__
   <form method="dialog" class="folder-card">
     <div class="folder-head"><div><strong>Project</strong><span>Choose where new tasks should work.</span></div><button class="icon-button" value="cancel" aria-label="Close"><span class="icon-slot" data-icon="x"></span></button></div>
     <button type="button" class="projectless-option" id="projectlessOption"><span class="icon-slot" data-icon="messageSquare"></span><span><strong>None</strong><small>Don't work in a project</small></span><span class="projectless-check icon-slot" data-icon="check"></span></button>
-    <div class="folder-path-row"><button type="button" class="icon-button" id="folderUp" title="Parent folder"><span class="icon-slot" data-icon="arrowUp"></span></button><input id="folderPathInput" spellcheck="false" autocomplete="off"><button type="button" class="folder-go" id="folderGo">Go</button></div>
+    <div class="folder-path-row"><button type="button" class="icon-button" id="folderUp" title="Parent folder" aria-label="Parent folder"><span class="icon-slot" data-icon="arrowUp"></span></button><input id="folderPathInput" aria-label="Folder path" autocapitalize="none" enterkeyhint="go" spellcheck="false" autocomplete="off"><button type="button" class="folder-go" id="folderGo">Go</button></div>
     <div class="folder-list" id="folderList"><div class="list-state">Loading folders…</div></div>
     <div class="folder-actions"><span id="folderSelection">No folder selected</span><button value="cancel" class="folder-cancel">Cancel</button><button type="button" class="folder-confirm" id="folderConfirm" disabled>Use this folder</button></div>
   </form>
@@ -263,7 +251,7 @@ __STYLES__
       <strong class="sr-only" id="settingsTitle">Settings</strong>
       <div class="settings-nav-toolbar-spacer" aria-hidden="true"></div>
       <button class="settings-nav-back" id="closeSettingsNav" type="button"><span class="icon-slot" data-icon="chevronLeft"></span><span>Back to app</span></button>
-      <label class="settings-search"><span class="icon-slot" data-icon="search"></span><input id="settingsSearch" type="search" aria-label="Search settings" placeholder="Search settings…" autocomplete="off"><button class="settings-search-clear icon-button small" id="clearSettingsSearch" type="button" aria-label="Clear settings search" hidden><span class="icon-slot" data-icon="x"></span></button></label>
+      <div class="settings-search"><span class="icon-slot" data-icon="search"></span><input id="settingsSearch" type="search" aria-label="Search settings" placeholder="Search settings…" autocomplete="off" enterkeyhint="search"><button class="settings-search-clear icon-button small" id="clearSettingsSearch" type="button" aria-label="Clear settings search" hidden><span class="icon-slot" data-icon="x"></span></button></div>
       <div class="settings-nav-scroll" id="settingsNavScroll">
         <section class="settings-nav-group" data-settings-group="personal"><h2>Personal</h2><button type="button" class="active" data-settings-page="general-settings"><span class="icon-slot" data-icon="wrench"></span><span>General</span></button><button type="button" data-settings-page="appearance"><span class="icon-slot" data-icon="monitor"></span><span>Appearance</span></button><button type="button" data-settings-page="agent"><span class="icon-slot" data-icon="terminal"></span><span>Configuration</span></button><button type="button" data-settings-page="profile"><span class="icon-slot" data-icon="userRound"></span><span>Profile</span></button><button type="button" data-settings-page="keyboard-shortcuts"><span class="icon-slot" data-icon="command"></span><span>Keyboard shortcuts</span></button></section>
         <section class="settings-nav-group" data-settings-group="integrations"><h2>Integrations</h2><button type="button" data-settings-page="plugins-settings"><span class="icon-slot" data-icon="wrench"></span><span>Plugins</span></button><button type="button" data-settings-page="skills-settings"><span class="icon-slot" data-icon="file"></span><span>Skills</span></button><button type="button" data-settings-page="browser-use"><span class="icon-slot" data-icon="globe"></span><span>Browser</span></button><button type="button" data-settings-page="computer-use"><span class="icon-slot" data-icon="monitor"></span><span>Computer use</span></button></section>
@@ -272,7 +260,7 @@ __STYLES__
         <div class="settings-nav-empty" id="settingsNavEmpty" hidden>No results found</div>
       </div>
     </aside>
-    <main class="settings-content" id="settingsContent">
+    <div class="settings-content" id="settingsContent">
       <section class="settings-page" data-settings-content="general-settings">
         <header class="settings-page-heading"><button class="settings-mobile-back icon-button" id="settingsMobileBack" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1 id="settingsPageTitle">General</h1></header>
         <div class="settings-section-title">Permissions</div>
@@ -300,7 +288,7 @@ __STYLES__
       <section class="settings-page" data-settings-content="profile" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Profile</h1></header><div class="settings-account-identity"><span class="account-avatar account-initials" id="settingsAccountAvatar">?</span><span><strong id="settingsAccountName">Settings</strong><small id="settingsAccountMeta"></small></span></div></section>
       <section class="settings-page" data-settings-content="keyboard-shortcuts" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Keyboard shortcuts</h1></header><div class="shortcut-row"><span>New chat</span><kbd>⌘ K</kbd></div><div class="shortcut-row"><span>Toggle bottom panel</span><kbd>⌘ J</kbd></div></section>
       <section class="settings-page" data-settings-content="placeholder" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1 id="settingsPlaceholderTitle"></h1></header><small id="settingsPlaceholderDescription" hidden></small><div id="settingsPlaceholderRows"></div></section>
-    </main>
+    </div>
   </div>
 </dialog>
 <dialog class="permission-confirm-dialog" id="fullAccessDialog" aria-labelledby="fullAccessTitle">
@@ -340,6 +328,6 @@ __STYLES__
     </div>
   </div>
 </dialog>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

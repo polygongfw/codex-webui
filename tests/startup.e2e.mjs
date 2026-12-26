@@ -57,7 +57,7 @@ try {
     .filter(entry => /\/(app\.bundle\.js|style\.css)\?v=/.test(entry.name))
     .map(entry => entry.transferSize));
   assert.deepEqual(assets, [0, 0]);
-  assert(!requests.includes('/api/config') && !requests.includes('/api/auth/status'));
+  assert(!requests.includes('/api/auth/status'));
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

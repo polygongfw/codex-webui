@@ -37,6 +37,7 @@ export function buildApprovalModel(request) {
     const network = params.networkApprovalContext;
     if (params.proposedNetworkPolicyAmendments?.length && hasDecision(available, "applyNetworkPolicyAmendment")) {
       const amendment = params.proposedNetworkPolicyAmendments.find((entry) => entry.action === "allow") || params.proposedNetworkPolicyAmendments[0];
+      const host = network?.host || amendment?.host || "";
       const leading = {
         label: amendment?.host ? `Always allow ${amendment.host}` : "Always allow",
         decision: { applyNetworkPolicyAmendment: { network_policy_amendment: amendment } },
@@ -45,8 +46,8 @@ export function buildApprovalModel(request) {
         ...base,
         kind: "network",
         identity: "Internet access",
-        title: `Allow ChatGPT to connect to ${network?.host || amendment?.host || "the internet"}?`,
-        subtitle: `${network?.host || amendment?.host} isn't on the current network allowlist`,
+        title: `Allow ChatGPT to connect to ${host || "the internet"}?`,
+        subtitle: host ? `${host} isn't on the current network allowlist` : params.reason || null,
         scoped: hasDecision(available, "acceptForSession") ? { label: "Allow this conversation", decision: "acceptForSession" } : null,
         leading,
       };
@@ -85,6 +86,8 @@ export function buildApprovalModel(request) {
     const fileAction = reads.length && writes.length ? `view and edit the contents of ${paths}` : writes.length ? `edit the contents of ${paths}` : reads.length ? `view the contents of ${paths}` : "";
     if (action && fileAction) action += ` and ${fileAction}`; else action ||= fileAction || "use additional permissions";
     const decision = (scope) => ({ permissions, scope, strictAutoReview: false });
+    const allowOnce = !Array.isArray(available) || hasDecision(available, "turn") || hasDecision(available, "accept");
+    const allowSession = !Array.isArray(available) || hasDecision(available, "session") || hasDecision(available, "acceptForSession");
     return {
       ...base,
       kind: "permission",
@@ -92,8 +95,8 @@ export function buildApprovalModel(request) {
       title: `Allow ChatGPT to ${action}?`,
       subtitle: params.reason || null,
       reason: null,
-      primary: { label: "Allow once", decision: decision("turn") },
-      scoped: { label: "Allow this conversation", decision: decision("session") },
+      primary: allowOnce ? { label: "Allow once", decision: decision("turn") } : { label: "Allow", decision: decision("turn") },
+      scoped: allowSession ? { label: "Allow this conversation", decision: decision("session") } : null,
       deny: { label: "Deny", decision: { permissions: {}, scope: "turn" } },
       cancel: null,
       permissions,
@@ -126,8 +129,8 @@ export function parseUnifiedDiff(diff = "") {
       files.push(file);
     }
     if (!file) continue;
-    if (raw.startsWith("--- ")) { file.oldPath = cleanDiffPath(raw.slice(4)); continue; }
-    if (raw.startsWith("+++ ")) { file.path = cleanDiffPath(raw.slice(4)); continue; }
+    if (!hunk && raw.startsWith("--- ")) { file.oldPath = cleanDiffPath(raw.slice(4)); continue; }
+    if (!hunk && raw.startsWith("+++ ")) { file.path = cleanDiffPath(raw.slice(4)); continue; }
     if (raw.startsWith("@@")) {
       hunk = { header: raw, lines: [] };
       file.hunks.push(hunk);
@@ -135,8 +138,8 @@ export function parseUnifiedDiff(diff = "") {
     }
     if (!hunk) continue;
     let type = "context";
-    if (raw.startsWith("+") && !raw.startsWith("+++")) { type = "add"; file.linesAdded++; linesAdded++; }
-    else if (raw.startsWith("-") && !raw.startsWith("---")) { type = "delete"; file.linesDeleted++; linesDeleted++; }
+    if (raw[0] === "+") { type = "add"; file.linesAdded++; linesAdded++; }
+    else if (raw[0] === "-") { type = "delete"; file.linesDeleted++; linesDeleted++; }
     else if (raw.startsWith("\\ No newline")) type = "meta";
     hunk.lines.push({ type, text: raw.slice(type === "add" || type === "delete" || type === "context" ? 1 : 0) });
   }
@@ -192,7 +195,7 @@ function hasShellControl(command = "") {
 function explorationCommand(command = "") {
   if (hasShellControl(command)) return null;
   const words = shellWords(command);
-  const name = words[0]?.split("/").at(-1);
+  const name = words[0]?.split(/[\\/]/).at(-1);
   const hasOption = (options) => words.some((word) => options.some((option) => word === option || word.startsWith(`${option}=`)));
   if (name === "find" && hasOption(["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"])) return null;
   if (name === "fd" && hasOption(["-x", "-X", "--exec", "--exec-batch"])) return null;
@@ -201,8 +204,19 @@ function explorationCommand(command = "") {
     return { category: "read", detail: target, activeLabel: "Reading", completedLabel: "Read", animation: "local-context" };
   }
   if (["rg", "grep", "ag", "ack"].includes(name)) {
-    const values = words.slice(1).filter((word) => !word.startsWith("-"));
-    const query = values[0];
+    const valueFlags = new Set(["-g", "--glob", "-t", "--type", "-T", "--type-not", "-e", "--regexp", "-f", "--file", "-A", "-B", "-C", "-m", "--max-count"]);
+    let query = "";
+    for (let i = 1; i < words.length; i += 1) {
+      const w = words[i];
+      if (valueFlags.has(w)) {
+        if (w === "-e" || w === "--regexp") { query = words[i + 1] || ""; break; }
+        i += 1;
+        continue;
+      }
+      if (w.startsWith("-")) continue;
+      query = w;
+      break;
+    }
     return { category: "search", detail: query ? `for ${query}` : "files", activeLabel: "Searching", completedLabel: "Searched", animation: "searching" };
   }
   if (["ls", "find", "fd"].includes(name)) {
@@ -328,12 +342,13 @@ export function splitDiffHunk(hunk = { lines: [] }) {
 export function permissionRows(permissions = {}) {
   const rows = [];
   if (permissions.network?.enabled) rows.push({ label: "Network", value: "Allow network access" });
-  const fs = permissions.fileSystem || {};
-  for (const path of fs.read || []) rows.push({ label: "Read", value: path });
-  for (const path of fs.write || []) rows.push({ label: "Write", value: path });
-  for (const entry of fs.entries || []) {
+  const fs = permissions.fileSystem && typeof permissions.fileSystem === "object" && !Array.isArray(permissions.fileSystem) ? permissions.fileSystem : {};
+  for (const path of Array.isArray(fs.read) ? fs.read : []) rows.push({ label: "Read", value: path });
+  for (const path of Array.isArray(fs.write) ? fs.write : []) rows.push({ label: "Write", value: path });
+  for (const entry of Array.isArray(fs.entries) ? fs.entries : []) {
+    if (!entry || typeof entry !== "object") continue;
     const path = entry.path?.path || entry.path?.pattern || entry.path?.value?.kind || "File system";
-    rows.push({ label: entry.access?.[0]?.toUpperCase() + entry.access?.slice(1) || "Access", value: path });
+    rows.push({ label: entry.access ? entry.access[0].toUpperCase() + entry.access.slice(1) : "Access", value: path });
   }
   return rows;
 }

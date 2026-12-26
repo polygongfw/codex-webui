@@ -1,21 +1,52 @@
+const MAX_SINGLE_DIFF_BYTES = 5 * 1024 * 1024;
+const MAX_TOTAL_DIFF_BYTES = 20 * 1024 * 1024;
+
 export class ReviewDiffStore {
-  constructor(maxEntries = 100) {
+  constructor(maxEntries = 100, maxTotalBytes = MAX_TOTAL_DIFF_BYTES) {
     this.maxEntries = maxEntries;
+    this.maxTotalBytes = maxTotalBytes;
+    this.totalBytes = 0;
     this.entries = new Map();
+  }
+
+  #deleteKey(key) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.totalBytes -= entry.bytes;
+    this.entries.delete(key);
+  }
+
+  #evict() {
+    while (this.entries.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) {
+      let victim = null;
+      for (const [k, v] of this.entries) {
+        if (!v.busy) { victim = k; break; }
+      }
+      if (victim == null) break;
+      this.#deleteKey(victim);
+    }
   }
 
   record({ threadId, turnId, diff }) {
     if (typeof threadId !== "string" || typeof turnId !== "string" || typeof diff !== "string" || !threadId || !turnId || !diff) return;
+    const bytes = Buffer.byteLength(diff, "utf8");
+    if (bytes > MAX_SINGLE_DIFF_BYTES) return;
     const key = `${threadId}\0${turnId}`;
     const existing = this.entries.get(key);
     if (existing?.diff === diff) {
+      existing.pendingDiff = null;
       this.entries.delete(key);
       this.entries.set(key, existing);
       return;
     }
-    this.entries.delete(key);
-    this.entries.set(key, { threadId, turnId, diff, state: "ready", busy: false });
-    while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value);
+    if (existing?.busy) {
+      existing.pendingDiff = { diff, bytes };
+      return;
+    }
+    if (existing) this.#deleteKey(key);
+    this.entries.set(key, { threadId, turnId, diff, bytes, state: "ready", busy: false, pendingDiff: null });
+    this.totalBytes += bytes;
+    this.#evict();
   }
 
   get(threadId, turnId) {
@@ -38,10 +69,20 @@ export class ReviewDiffStore {
     if (!entry) return;
     entry.busy = false;
     if (success) entry.state = action === "undo" ? "undone" : "ready";
+    if (entry.pendingDiff) {
+      const pending = entry.pendingDiff;
+      this.totalBytes = this.totalBytes - entry.bytes + pending.bytes;
+      entry.diff = pending.diff;
+      entry.bytes = pending.bytes;
+      entry.pendingDiff = null;
+      entry.state = "ready";
+      this.#evict();
+    }
   }
 
   clear() {
     this.entries.clear();
+    this.totalBytes = 0;
   }
 }
 

@@ -1,5 +1,7 @@
 // Cosmetic feedback must never own navigation, focus, scrolling or data delivery.
-export const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+export const reducedMotion = typeof matchMedia === 'function'
+  ? matchMedia('(prefers-reduced-motion: reduce)')
+  : { matches: false, addEventListener() {} };
 const scenes = new Map();
 const busy = new WeakMap();
 
@@ -22,10 +24,11 @@ reducedMotion.addEventListener('change', () => {
 // The newest operation owns the visual state. A late completion cannot clear a newer one.
 // Slow requests get an indicator; a cache hit never flashes a loader.
 export function beginPending(node, onSlow) {
+  if (!node) return () => {};
   endPending(node);
   node.setAttribute('aria-busy', 'true');
   const lease = {timer: setTimeout(() => {
-    if (busy.get(node) !== lease) return;
+    if (busy.get(node) !== lease || node.isConnected === false) return;
     node.dataset.pendingVisible = '';
     onSlow?.();
   }, 160)};
@@ -33,6 +36,7 @@ export function beginPending(node, onSlow) {
   return () => { if (busy.get(node) === lease) endPending(node); };
 }
 export function endPending(node) {
+  if (!node) return;
   const lease = busy.get(node);
   if (!lease) return;
   clearTimeout(lease.timer);

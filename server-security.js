@@ -1,6 +1,10 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { lstatSync, statSync } from "node:fs";
+import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { realPath } from "./security-paths.js";
+
+const scryptAsync = promisify(scrypt);
 
 const BROWSER_RPC_METHODS = new Set([
   "model/list",
@@ -23,12 +27,15 @@ const PUBLIC_ASSETS = new Set([
   "/index.html",
   "/style.css",
   "/favicon.svg",
+  "/head-init.js",
   "/auth-bootstrap.js",
   "/i18n.js",
   "/codex-brand.js",
   "/app.bundle.js",
+  "/terminal.bundle.js",
+  "/lottie.bundle.js",
+  "/katex.bundle.js",
   "/assets/codex-app-icon-128.png",
-  "/assets/codex-app-icon.png",
   "/assets/codex-motion/local-context.json",
   "/assets/codex-motion/searching.json",
   "/assets/codex-motion/list-files.json",
@@ -89,10 +96,20 @@ export function passwordSessionCookie(token, { secure = false, maxAgeSeconds = M
   return `${PASSWORD_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${secure ? "; Secure" : ""}`;
 }
 
+export function clearPasswordSessionCookie({ secure = false } = {}) {
+  return `${PASSWORD_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
 export function createStoredPassword(password, { salt = randomBytes(16).toString("base64url") } = {}) {
   if (typeof password !== "string" || !password || typeof salt !== "string" || !salt) throw new Error("Password and salt are required");
   const hash = scryptSync(password, salt, 32).toString("base64url");
   return { version: STORED_PASSWORD_VERSION, algorithm: "scrypt", salt, hash };
+}
+
+export async function createStoredPasswordAsync(password, { salt = randomBytes(16).toString("base64url") } = {}) {
+  if (typeof password !== "string" || !password || typeof salt !== "string" || !salt) throw new Error("Password and salt are required");
+  const derived = await scryptAsync(password, salt, 32);
+  return { version: STORED_PASSWORD_VERSION, algorithm: "scrypt", salt, hash: Buffer.from(derived).toString("base64url") };
 }
 
 export function isStoredPassword(value) {
@@ -108,6 +125,14 @@ export function verifyStoredPassword(password, credential) {
   if (typeof password !== "string" || !isStoredPassword(credential)) return false;
   try { return safeEqual(scryptSync(password, credential.salt, 32).toString("base64url"), credential.hash); }
   catch { return false; }
+}
+
+export async function verifyStoredPasswordAsync(password, credential) {
+  if (typeof password !== "string" || !isStoredPassword(credential)) return false;
+  try {
+    const derived = await scryptAsync(password, credential.salt, 32);
+    return safeEqual(Buffer.from(derived).toString("base64url"), credential.hash);
+  } catch { return false; }
 }
 
 export function storedPasswordSessionSecret(credential) {
@@ -133,16 +158,22 @@ function isLoopbackHost(hostHeader) {
 
 function isSameOrigin(origin, hostHeader) {
   if (!origin) return true;
-  try { return new URL(origin).host.toLowerCase() === String(hostHeader || "").toLowerCase(); }
-  catch { return false; }
+  try {
+    const parsedOrigin = new URL(origin);
+    const parsedHost = new URL(`${parsedOrigin.protocol}//${String(hostHeader || "")}`);
+    return parsedOrigin.host.toLowerCase() === parsedHost.host.toLowerCase();
+  } catch { return false; }
 }
 
 function suppliedToken(authorization) {
-  if (!authorization) return null;
-  if (authorization.startsWith("Bearer ")) return authorization.slice(7);
-  if (!authorization.startsWith("Basic ")) return null;
+  if (!authorization || typeof authorization !== "string") return null;
+  const match = authorization.match(/^(Bearer|Basic)\s+(.+)$/i);
+  if (!match) return null;
+  const scheme = match[1].toLowerCase();
+  const value = match[2];
+  if (scheme === "bearer") return value;
   try {
-    const decoded = Buffer.from(authorization.slice(6), "base64").toString("utf8");
+    const decoded = Buffer.from(value, "base64").toString("utf8");
     const separator = decoded.indexOf(":");
     if (separator < 0 || decoded.slice(0, separator) !== "codex") return null;
     return decoded.slice(separator + 1);
@@ -167,12 +198,12 @@ export function isRequestAuthorized({ remoteAddress, hostHeader, authorization, 
 
 export function resolveSafeRegularFile(root, relativePath) {
   try {
-    const canonicalRoot = realpathSync(root);
+    const canonicalRoot = realPath(root);
     const candidate = resolve(root, relativePath);
     if (!inside(candidate, resolve(root))) return null;
     const metadata = lstatSync(candidate);
     if (metadata.isSymbolicLink() || !metadata.isFile()) return null;
-    const canonicalFile = realpathSync(candidate);
+    const canonicalFile = realPath(candidate);
     if (!inside(canonicalFile, canonicalRoot) || !statSync(canonicalFile).isFile()) return null;
     return canonicalFile;
   } catch { return null; }

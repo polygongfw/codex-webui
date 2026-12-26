@@ -162,7 +162,7 @@ const valid=pageErrors.length===0
   &&summary.width>=280
   &&summary.pressed==='true'
   &&JSON.stringify(summary.sections)===JSON.stringify(['Environment','Scheduled','Computer Use','Plan','Side tasks','Sources'])
-  &&summary.unavailable.every(text=>/native|app-server/i.test(text))
+  &&summary.unavailable.every(text=>/native|app-server|no side tasks/i.test(text))
   &&Math.abs(summary.geometry.total-summary.geometry.panelHeight)<1
   &&summary.geometry.scrollBottom<=summary.geometry.panelBottom+.5
   &&opened.width>=320

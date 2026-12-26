@@ -1,5 +1,8 @@
 node_modules/
 public/app.bundle.js
+public/katex.bundle.js
+public/lottie.bundle.js
+public/terminal.bundle.js
 docs/app-server-schema/
 .artifacts/
 /index.html

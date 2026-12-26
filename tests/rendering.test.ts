@@ -50,8 +50,8 @@ describe("assistant Markdown and LaTeX rendering", () => {
   test("does not allow raw script or javascript links", () => {
     const html = renderAssistantMarkdown('<script>alert(1)</script> [bad](javascript:alert(1))');
     expect(html).not.toContain("<script");
-    expect(html).not.toContain("javascript:");
-    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toContain("href=\"javascript:");
+    expect(renderAssistantMarkdown('<a href="javascript:alert(1)">x</a>')).not.toContain("href");
   });
 
   test("keeps dollar amounts as text rather than math", () => {

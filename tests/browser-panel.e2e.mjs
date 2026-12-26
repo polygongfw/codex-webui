@@ -1,7 +1,11 @@
+import { createServer } from 'node:http';
 import { chromium } from 'playwright';
 import { launchOptions } from './browser-runtime.mjs';
 
 const base=process.env.CODEX_WEBUI_TEST_URL||'http://127.0.0.1:8899';
+const frameServer=createServer((req,res)=>{res.writeHead(200,{'content-type':'text/html; charset=utf-8'});res.end(`<!doctype html><title>${req.url}</title><body>${req.url}</body>`)});
+await new Promise(resolve=>frameServer.listen(0,'127.0.0.1',resolve));
+const frameBase=`http://127.0.0.1:${frameServer.address().port}`;
 const browser=await chromium.launch(launchOptions());
 const results=[];
 
@@ -20,8 +24,8 @@ for(const viewport of [{width:1280,height:720},{width:360,height:700}]){
   await page.fill('#browserUrl','javascript:alert(1)');
   await page.press('#browserUrl','Enter');
   await page.waitForFunction(()=>document.querySelector('#browserNoticeTitle').textContent==='Invalid address');
-  const first=`${base}/api/config?browser=first`;
-  const second=`${base}/api/config?browser=second`;
+  const first=`${frameBase}/frame?browser=first`;
+  const second=`${frameBase}/frame?browser=second`;
   await page.fill('#browserUrl',first);
   await page.press('#browserUrl','Enter');
   await page.waitForFunction(()=>document.querySelector('#browserStatus')?.dataset.tone==='loaded');
@@ -60,6 +64,7 @@ for(const viewport of [{width:1280,height:720},{width:360,height:700}]){
 }
 
 await browser.close();
+frameServer.close();
 console.log(JSON.stringify(results,null,2));
 if(results.some(result=>!result.emptyExternalHidden||!result.panelVisible||result.tabSelected!=='true'||result.history.length!==2||result.historyIndex!==1||result.backDisabled||!result.forwardDisabled||result.externalHref!==result.history[1]||result.frameSrc!==result.history[1]||!result.frameSandbox?.includes('allow-scripts')||result.scrollWidth>result.width||result.errors.length))process.exit(1);
 if(results[1].panelWidth!==360)process.exit(1);

@@ -1,4 +1,9 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+const MAX_READ_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_CACHED_SESSIONS = 200;
+let fallbackItemSeq = 0;
 
 function contentText(content) {
   if (typeof content === "string") return content;
@@ -55,14 +60,14 @@ function messageItem(payload) {
   if (payload?.type !== "message" || payload.role !== "assistant") return null;
   const text = contentText(payload.content);
   if (!text) return null;
-  return { id: payload.id || `host-message-${Date.now()}`, type: "agentMessage", text, phase: payload.phase || "final_answer" };
+  return { id: payload.id || `host-message-${Date.now()}-${++fallbackItemSeq}`, type: "agentMessage", text, phase: payload.phase || "final_answer" };
 }
 
 function reasoningItem(payload) {
   if (payload?.type !== "reasoning") return null;
   const summary = contentText(payload.summary);
   if (!summary) return null;
-  return { id: payload.id || `host-reasoning-${Date.now()}`, type: "reasoning", summary: [summary], status: "completed" };
+  return { id: payload.id || `host-reasoning-${Date.now()}-${++fallbackItemSeq}`, type: "reasoning", summary: [summary], status: "completed" };
 }
 
 function newState() {
@@ -238,13 +243,29 @@ export class LiveSessionStore {
     let entry = this.#entries.get(path);
     const fd = openSync(path, "r");
     try {
-      const size = fstatSync(fd).size;
-      if (!entry || size < entry.offset) entry = { offset: 0, remainder: "", state: newState() };
+      const st = fstatSync(fd);
+      const size = st.size;
+      const ino = st.ino;
+      const mtimeMs = st.mtimeMs;
+      if (!entry || size < entry.offset || (entry.ino && ino && entry.ino !== ino)) {
+        entry = { offset: 0, ino, size: 0, mtimeMs: 0, remainder: "", decoder: new StringDecoder("utf8"), state: newState(), cachedSnapshot: null };
+      }
+      let changed = false;
       if (size > entry.offset) {
-        const bytes = Buffer.allocUnsafe(size - entry.offset);
-        readSync(fd, bytes, 0, bytes.length, entry.offset);
-        entry.offset = size;
-        const lines = (entry.remainder + bytes.toString("utf8")).split("\n");
+        changed = true;
+        const buf = Buffer.alloc(Math.min(MAX_READ_CHUNK_BYTES, size - entry.offset));
+        let offset = entry.offset;
+        let text = "";
+        // Read in bounded chunks and advance strictly by bytesRead.
+        while (offset < size) {
+          const want = Math.min(buf.length, size - offset);
+          const bytesRead = readSync(fd, buf, 0, want, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+          text += entry.decoder.write(buf.subarray(0, bytesRead));
+        }
+        entry.offset = offset;
+        const lines = (entry.remainder + text).split("\n");
         entry.remainder = lines.pop() || "";
         for (const line of lines) {
           if (!line.trim()) continue;
@@ -252,12 +273,22 @@ export class LiveSessionStore {
           catch { /* Ignore malformed historical records. */ }
         }
       }
+      entry.ino = ino;
+      entry.size = size;
+      entry.mtimeMs = mtimeMs;
+      if (changed || !entry.cachedSnapshot) {
+        entry.cachedSnapshot = {
+          active: entry.state.active,
+          lastEventAt: entry.state.lastEventAt,
+          turn: entry.state.active && entry.state.turn ? structuredClone(entry.state.turn) : null,
+        };
+      }
+      this.#entries.delete(path);
       this.#entries.set(path, entry);
-      return {
-        active: entry.state.active,
-        lastEventAt: entry.state.lastEventAt,
-        turn: entry.state.active && entry.state.turn ? structuredClone(entry.state.turn) : null,
-      };
+      while (this.#entries.size > MAX_CACHED_SESSIONS) {
+        this.#entries.delete(this.#entries.keys().next().value);
+      }
+      return entry.cachedSnapshot;
     } finally { closeSync(fd); }
   }
 

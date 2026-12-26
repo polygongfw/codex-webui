@@ -19,10 +19,13 @@ export function normalizePathKey(input = "") {
   const raw = String(input || "").trim();
   if (!raw) return "";
   let normalized = raw.replace(/\\/g, "/");
+  const isUnc = normalized.startsWith("//");
+  normalized = normalized.replace(/\/{2,}/g, "/");
+  if (isUnc) normalized = `/${normalized}`;
   if (/^[A-Za-z]:\/?$/.test(normalized)) return `${normalized[0].toLowerCase()}:/`;
-  if (normalized === "/") return "/";
+  if (normalized === "/" || normalized === "//") return normalized;
   normalized = normalized.replace(/\/+$/, "");
-  if (/^[A-Za-z]:\//.test(normalized)) return normalized.toLowerCase();
+  if (/^[A-Za-z]:\//.test(normalized) || normalized.startsWith("//")) return normalized.toLowerCase();
   return normalized;
 }
 
@@ -144,7 +147,7 @@ export function resolveEffectiveModelState({
   } else if (modelId && modelId === configDefaultModel) {
     effort = savedEffort || configDefaultEffort || "";
   } else {
-    effort = savedEffort || "";
+    effort = savedEffort || configDefaultEffort || "";
   }
 
   return {
@@ -176,14 +179,11 @@ export function removeMentionFromText(text = "", tokenValue = "") {
   if (!source || !needle) return source;
   const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const soloLine = new RegExp(`(?:^|\\r?\\n)[ \\t]*@${escaped}[ \\t]*(?=\\r?\\n|$)`, "g");
-  const inline = new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, "g");
+  const inline = new RegExp(`([ \\t]*)@${escaped}(?=[ \\t]|[.,;:!?)]|$)([ \\t]*)`, "g");
   return source
-    .replace(soloLine, (match, offset) => (offset === 0 ? "" : ""))
-    .replace(inline, (_match, prefix) => (prefix === "\n" ? "\n" : ""))
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/^[ \t]+|[ \t]+$/gm, (m, offset, whole) => (offset === 0 || whole[offset - 1] === "\n" ? "" : m))
-    .replace(/^\r?\n/, "")
-    .trimStart();
+    .replace(soloLine, "")
+    .replace(inline, (_match, before, after) => (before && after ? " " : ""))
+    .replace(/^\r?\n/, "");
 }
 
 export function resolveComposerPlaceholder({

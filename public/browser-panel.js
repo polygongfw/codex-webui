@@ -1,5 +1,5 @@
 const HTTP_PROTOCOLS = new Set(["http:", "https:"]);
-const BASE_BROWSER_SANDBOX = "allow-downloads allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-presentation allow-scripts";
+const BASE_BROWSER_SANDBOX = "allow-downloads allow-forms allow-popups allow-presentation allow-scripts";
 
 export function normalizeBrowserUrl(value) {
   const raw = String(value ?? "").trim();
