@@ -86,9 +86,9 @@ export function createSidebarProjects(request, readRepo = repository) {
     if (!Array.isArray(threads) || !threads.length) return threads || [];
     const now = Date.now();
     if (now >= expires) {
-      expires = now + 30000;
+      expires = now + 60000;
       listing = listProjects().catch(() => {
-        // Short cooldown on transient errors instead of caching empty for 30s.
+        // Short cooldown on transient errors instead of caching empty for 60s.
         expires = Math.min(expires, Date.now() + 3000);
         return [];
       });
@@ -134,7 +134,7 @@ export function createSidebarProjects(request, readRepo = repository) {
           const existing = cache.get(key);
           if (!existing || existing.expires <= now) {
             const pendingValue = Promise.resolve().then(() => readRepo(fsPath)).catch(() => null);
-            cache.set(key, {expires: now + 60000, value: pendingValue});
+            cache.set(key, {expires: now + 180000, value: pendingValue});
             while (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
           }
           metadata.set(key, await cache.get(key).value);

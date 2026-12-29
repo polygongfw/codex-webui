@@ -62,10 +62,10 @@ try{
     return !first&&!second;
   },screenshot);
   if(!imagePastePrevented)throw new Error('Image-only paste should be handled by the attachment uploader');
-  await page.waitForFunction(()=>document.querySelector('#prompt').value.split('Attached file: ').length===3);
+  await page.waitForFunction(()=>document.querySelectorAll('#composerContextTray .composer-attachment-chip.is-image').length===2);
   await Promise.all(uploads);
   if(pastedFiles.length!==2||pastedFiles.some(path=>dirname(dirname(path))!==join(root,'tmp')||!readFileSync(path).equals(Buffer.from(screenshot,'base64'))))throw new Error('Pasted images did not upload to tmp with their original bytes');
-  if(!(await page.locator('#prompt').inputValue()).startsWith('Look at this screenshot'))throw new Error('Pasting an image replaced the draft');
+  if((await page.locator('#prompt').inputValue())!=='Look at this screenshot')throw new Error('Pasting an image modified the draft text');
   const textPasteAllowed=await page.evaluate(()=>{
     const clipboardData=new DataTransfer();
     clipboardData.setData('text/plain','Plain text');
@@ -85,8 +85,9 @@ try{
      await page.evaluate(()=>Boolean(window.previewScriptRan)))throw new Error('Preview rendered active Markdown content');
   await page.keyboard.press('Escape');
   await page.getByRole('link',{name:'Log',exact:true}).click();
-  await page.locator('#filePreviewContent mark').waitFor();
-  if(await page.locator('#filePreviewContent mark').textContent()!=='second line\nthird line')throw new Error('Preview did not highlight cited log lines');
+  await page.locator('#filePreviewContent .fp-line.fp-mark').first().waitFor();
+  const markedLines=await page.locator('#filePreviewContent .fp-line.fp-mark .fp-code').allTextContents();
+  if(markedLines.join('\n')!=='second line\nthird line')throw new Error('Preview did not highlight cited log lines');
   if(!(await page.locator('#filePreviewStatus').textContent()).includes('512 KiB'))throw new Error('Large preview did not indicate truncation');
   await page.keyboard.press('Escape');
   const link=page.getByRole('link',{name:"agent's result.txt",exact:true});

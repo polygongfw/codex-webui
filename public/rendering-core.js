@@ -530,4 +530,87 @@ export function renderFileMarkdown(source) {
   });
 }
 
-export { escapeHtml };
+// Split highlighted HTML across newlines while keeping open <span> tags balanced per line.
+export function highlightCodeLines(source, rawLang) {
+  const html = highlightCode(source, rawLang);
+  const lines = [];
+  const openTags = [];
+  let current = "";
+  const tokenRe = /(<span\b[^>]*>|<\/span>|\n)/g;
+  let last = 0;
+  let match;
+  while ((match = tokenRe.exec(html)) !== null) {
+    if (match.index > last) current += html.slice(last, match.index);
+    const tok = match[0];
+    if (tok === "\n") {
+      current += "</span>".repeat(openTags.length);
+      lines.push(current);
+      current = openTags.join("");
+    } else if (tok === "</span>") {
+      openTags.pop();
+      current += tok;
+    } else {
+      openTags.push(tok);
+      current += tok;
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < html.length) current += html.slice(last);
+  current += "</span>".repeat(openTags.length);
+  lines.push(current);
+  return lines;
+}
+
+// Split markdown into completed leading blocks + active trailing block outside fences/math/lists.
+export function splitStableMarkdownPrefix(source = "") {
+  const normalized = String(source || "").replace(/\r\n/g, "\n");
+  // Fall back to full parse if document contains reference-style link definitions.
+  if (normalized.length < 600 || /^ {0,3}\[[^\]]+\]:\s+\S/m.test(normalized)) {
+    return { prefix: "", tail: normalized };
+  }
+  const lines = normalized.split("\n");
+  const isBullet = (s) => /^ {0,3}[-+*]\s+/.test(s);
+  const isOrdered = (s) => /^ {0,3}\d+[.)]\s+/.test(s);
+  let inFence = null;
+  let inDisplayMath = false;
+  let blockHead = "";
+  let lastBreakIdx = -1;
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const line = lines[i];
+    if (inFence) {
+      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
+      if (close && close[1][0] === inFence[0] && close[1].length >= inFence.length) {
+        inFence = null;
+        blockHead = "";
+      }
+      continue;
+    }
+    // CommonMark: backtick fence info strings cannot contain backticks (prevents ```inline``` false opens).
+    const openFence = line.match(/^ {0,3}(`{3,}[^`]*|~{3,}.*)$/);
+    if (openFence) {
+      inFence = openFence[1].match(/^(`+|~+)/)[1];
+      continue;
+    }
+    if (/^\s*\$\$\s*$/.test(line)) { inDisplayMath = !inDisplayMath; continue; }
+    if (/^\s*\\\[\s*$/.test(line)) { inDisplayMath = true; continue; }
+    if (/^\s*\\\]\s*$/.test(line)) { inDisplayMath = false; continue; }
+    if (line.trim() !== "") {
+      if (!blockHead && !/^(?: {2,}|\t)/.test(line)) blockHead = line;
+      continue;
+    }
+    if (!inDisplayMath) {
+      // Only break before a non-indented continuation block and avoid splitting loose lists.
+      const next = lines[i + 1] || "";
+      const sameList = (isBullet(blockHead) && isBullet(next)) || (isOrdered(blockHead) && isOrdered(next));
+      if (next && !/^(?: {2,}|\t)/.test(next) && !sameList) lastBreakIdx = i;
+      if (next && !/^(?: {2,}|\t)/.test(next)) blockHead = "";
+    }
+  }
+  if (lastBreakIdx < 2) return { prefix: "", tail: normalized };
+  return {
+    prefix: lines.slice(0, lastBreakIdx + 1).join("\n"),
+    tail: lines.slice(lastBreakIdx + 1).join("\n"),
+  };
+}
+
+export { escapeHtml, highlightCode };

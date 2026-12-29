@@ -124,12 +124,13 @@ const extraAllowedRoots = (process.env.CODEX_WEBUI_ALLOWED_ROOTS || "")
   .map((item) => resolve(item));
 const browseRoots = [...new Set([...defaultBrowseRoots(homeDir), ...extraAllowedRoots])];
 const workspaceRoots = [...new Set([...browseRoots, defaultCwd])];
-const proxiedWorkspaceRoots = [defaultCwd];
+const proxiedProjectRoots = [...new Set([defaultCwd, ...extraAllowedRoots])];
+const proxiedWorkspaceRoots = proxiedProjectRoots;
 const posixTmpRoots = process.platform === "win32" ? [resolve(tmpdir())] : [resolve(tmpdir()), resolve("/tmp")];
 const imageRoots = [...new Set([...workspaceRoots, uploadRoot, ...posixTmpRoots])];
-const proxiedImageRoots = [...new Set([defaultCwd, uploadRoot])];
+const proxiedImageRoots = [...new Set([...proxiedProjectRoots, uploadRoot])];
 const fileRoots = [...new Set([...workspaceRoots, uploadRoot, ...posixTmpRoots])];
-const proxiedFileRoots = [...new Set([defaultCwd, uploadRoot])];
+const proxiedFileRoots = [...new Set([...proxiedProjectRoots, uploadRoot])];
 const reviewRoots = [resolve(configuredReviewRoot || defaultCwd)];
 const clients = new Set<WebSocket>();
 const sseClients = new Set<ServerResponse>();
@@ -429,12 +430,22 @@ function broadcast(data: any) {
   }
 }
 
-async function dispatchBrowserMessage(message: any) {
+const PROXIED_CWD_RPC_METHODS = new Set(["thread/start", "thread/fork", "thread/resume", "turn/start", "turn/steer"]);
+
+function validateProxiedRpcParams(method: string, params: any) {
+  if (!PROXIED_CWD_RPC_METHODS.has(method)) return;
+  if (typeof params.cwd !== "string" || !params.cwd.trim()) return;
+  // Allow defaultCwd + configured browse/allowed roots (includes CODEX_WEBUI_ALLOWED_ROOTS) while rejecting outside/sensitive paths.
+  params.cwd = resolveBrowsePath(params.cwd, workspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
+}
+
+async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) {
   const id = message?.id;
   if (message?.type === "rpc") {
     try {
       if (!isAllowedBrowserRpcMethod(message.method)) throw new Error("RPC method is not available to browser clients");
-      const params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? message.params : {};
+      const params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? { ...message.params } : {};
+      if (isProxied) validateProxiedRpcParams(message.method, params);
       const result = message.method === "host/thread/live"
         ? await readLiveThread(params.threadId)
         : await request(message.method, params);
@@ -470,9 +481,9 @@ async function dispatchBrowserMessage(message: any) {
   throw new Error("Unsupported browser bridge message");
 }
 
-async function handleClient(client: WebSocket, message: any) {
+async function handleClient(client: WebSocket, message: any, isProxied = false) {
   try {
-    if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(await dispatchBrowserMessage(message)));
+    if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(await dispatchBrowserMessage(message, { isProxied })));
   } catch (error) {
     if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(rpcErrorPayload(message?.id, error)));
   }
@@ -707,7 +718,7 @@ function sendStaticBuffer(req: IncomingMessage, res: ServerResponse, file: strin
   if (compressible) {
     const accept = String(req.headers["accept-encoding"] || "");
     baseHeaders.vary = "Accept-Encoding";
-    if (/\bbr\b/i.test(accept)) {
+    if (acceptsEncoding(accept, "br")) {
       if (!asset.br) {
         asset.br = brotliCompressSync(asset.raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
       }
@@ -715,7 +726,7 @@ function sendStaticBuffer(req: IncomingMessage, res: ServerResponse, file: strin
       res.end(req.method === "HEAD" ? undefined : asset.br);
       return;
     }
-    if (/\bgzip\b/i.test(accept)) {
+    if (acceptsEncoding(accept, "gzip")) {
       if (!asset.gz) asset.gz = gzipSync(asset.raw, { level: 6 });
       res.writeHead(200, { ...baseHeaders, "content-encoding": "gzip", "content-length": String(asset.gz.length) });
       res.end(req.method === "HEAD" ? undefined : asset.gz);
@@ -748,6 +759,7 @@ const versionedAssets = new Set([
   "/style.css", "/head-init.js", "/app.bundle.js", "/terminal.bundle.js",
   "/lottie.bundle.js", "/katex.bundle.js", "/auth-bootstrap.js", "/i18n.js",
   "/codex-brand.js", "/favicon.svg", "/manifest.webmanifest",
+  "/vendor/katex/katex.min.css", "/vendor/xterm/xterm.css",
 ]);
 const assetVersions = new Map<string, { stamp: string; version: string }>();
 
@@ -763,6 +775,21 @@ function assetVersion(path: string) {
   return version;
 }
 
+function acceptsEncoding(header: string, encoding: string) {
+  const target = encoding.toLowerCase();
+  for (const part of String(header || "").split(",")) {
+    const [rawName, ...params] = part.trim().split(";");
+    if (rawName?.trim().toLowerCase() !== target) continue;
+    let q = 1;
+    for (const p of params) {
+      const m = p.trim().match(/^q=([0-9.]+)$/i);
+      if (m) { q = Number(m[1]); break; }
+    }
+    return Number.isFinite(q) && q > 0;
+  }
+  return false;
+}
+
 function sendShell(req: IncomingMessage, res: ServerResponse, authenticated: boolean, reqBase = "", terminalDisabled = false) {
   const file = resolvePublicAsset("/", publicDir);
   if (!file) {
@@ -776,6 +803,8 @@ function sendShell(req: IncomingMessage, res: ServerResponse, authenticated: boo
     ["webui-terminal-src", "/terminal.bundle.js"],
     ["webui-lottie-src", "/lottie.bundle.js"],
     ["webui-katex-src", "/katex.bundle.js"],
+    ["webui-katex-css", "/vendor/katex/katex.min.css"],
+    ["webui-xterm-css", "/vendor/xterm/xterm.css"],
   ].map(([name, path]) => {
     const version = assetVersion(path);
     const target = `${reqBase}${path}${version ? `?v=${version}` : ""}`;
@@ -784,7 +813,7 @@ function sendShell(req: IncomingMessage, res: ServerResponse, authenticated: boo
   const startup = (authenticated
     ? `<meta name="webui-config" content="${encodeURIComponent(JSON.stringify(currentClientConfig()))}">`
     : passwordSetupRequired() ? '<meta name="webui-setup">' : "") + baseMeta + noTermMeta + chunkMeta;
-  const styles = authenticated ? '<link rel="stylesheet" href="/vendor/katex/katex.min.css"><link rel="stylesheet" href="/vendor/xterm/xterm.css">' : "";
+  const styles = "";
   const html = loadStaticAsset(file).raw.toString("utf8")
     .replace("__ENTRY__", authenticated ? "/app.bundle.js" : "/auth-bootstrap.js")
     .replace("__STYLES__", styles)
@@ -803,7 +832,13 @@ function sendShell(req: IncomingMessage, res: ServerResponse, authenticated: boo
     "content-security-policy": APP_CSP,
     vary: "Accept-Encoding",
   };
-  if (/\bgzip\b/i.test(accept) && raw.length >= 1024) {
+  if (acceptsEncoding(accept, "br") && raw.length >= 1024) {
+    const br = brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
+    res.writeHead(200, { ...headers, "content-encoding": "br", "content-length": String(br.length) });
+    res.end(req.method === "HEAD" ? undefined : br);
+    return;
+  }
+  if (acceptsEncoding(accept, "gzip") && raw.length >= 1024) {
     const gz = gzipSync(raw, { level: 6 });
     res.writeHead(200, { ...headers, "content-encoding": "gzip", "content-length": String(gz.length) });
     res.end(req.method === "HEAD" ? undefined : gz);
@@ -976,7 +1011,7 @@ const server = createServer(async (req, res) => {
       const message = url.pathname === "/api/rpc"
         ? { type: "rpc", id: payload.id, method: payload.method, params: payload.params || {} }
         : { type: payload.error ? "codex/error" : "codex/response", requestId: payload.requestId, result: payload.result, error: payload.error };
-      const reply = await dispatchBrowserMessage(message);
+      const reply = await dispatchBrowserMessage(message, { isProxied: isProxiedRequest(req) });
       sendJson(res, 200, reply);
     } catch (error: any) {
       const status = error?.code === "PAYLOAD_TOO_LARGE" ? 413 : 400;
@@ -1352,14 +1387,15 @@ server.on("upgrade", (req, socket, head) => {
   const target = pathname === "/terminal" ? terminalWss : wss;
   target.handleUpgrade(req, socket, head, client => target.emit("connection", client, req));
 });
-wss.on("connection", (client) => {
+wss.on("connection", (client, req) => {
+  const proxied = isProxiedRequest(req);
   clients.add(client);
   wsAlive.set(client, true);
   client.on("pong", () => wsAlive.set(client, true));
   client.on("error", () => { clients.delete(client); client.terminate(); });
   client.send(JSON.stringify({ type: "bridge/status", status: connected ? "connected" : "connecting" }));
   client.on("message", (raw) => {
-    try { handleClient(client, JSON.parse(String(raw))); }
+    try { handleClient(client, JSON.parse(String(raw)), proxied); }
     catch (error) {
       if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "rpc/error", error: String(error) }));
     }

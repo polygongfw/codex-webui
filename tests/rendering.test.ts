@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { agentMessageText, isImageReference, itemImageReferences, localDownloadUrl, localImageUrl, parseFileReference, renderAssistantMarkdown, renderItemImages } from "../public/rendering.js";
+import { highlightCodeLines, splitStableMarkdownPrefix } from "../public/rendering-core.js";
 
 describe("assistant Markdown and LaTeX rendering", () => {
   test("renders headings, lists and fenced code blocks", () => {
@@ -21,6 +22,43 @@ describe("assistant Markdown and LaTeX rendering", () => {
     expect(html).toContain('class="tok-type"');
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
+  });
+
+  test("splits completed markdown blocks safely outside fences", () => {
+    const leading = `${"# Heading\n\n" + "Paragraph line with detail. ".repeat(30)}\n\n`;
+    const doc = `${leading}\`\`\`ts\nconst open = true;\n\nconst stillInside = 1;`;
+    const split = splitStableMarkdownPrefix(doc);
+    expect(split.prefix.length).toBeGreaterThan(200);
+    expect(split.tail).toContain("```ts");
+    expect(split.tail).toContain("const stillInside = 1;");
+    expect(split.prefix + "\n" + split.tail).toBe(doc);
+  });
+
+  test("does not treat inline triple backticks as an open fence or split loose lists", () => {
+    const inlineDoc = `${"a".repeat(300)}\n\n\`\`\`inline\`\`\`\n\n${"b".repeat(350)}\n\nend`;
+    const inlineSplit = splitStableMarkdownPrefix(inlineDoc);
+    expect(inlineSplit.prefix.length).toBeGreaterThan(600);
+    expect(inlineSplit.tail).toBe("end");
+
+    const olDoc = `1. ${"a".repeat(320)}\n\n2. ${"b".repeat(320)}\n\n3. last`;
+    expect(splitStableMarkdownPrefix(olDoc).prefix).toBe("");
+
+    const ulDoc = `- ${"a".repeat(320)}\n\n- ${"b".repeat(320)}\n\n- last`;
+    expect(splitStableMarkdownPrefix(ulDoc).prefix).toBe("");
+  });
+
+  test("balances highlight span tags across multiline comments and strings", () => {
+    const jsLines = highlightCodeLines("/* line1\nline2\nline3 */", "js");
+    expect(jsLines).toEqual([
+      '<span class="tok-cmt">/* line1</span>',
+      '<span class="tok-cmt">line2</span>',
+      '<span class="tok-cmt">line3 */</span>',
+    ]);
+    const htmlLines = highlightCodeLines("<!-- first\nsecond -->", "html");
+    expect(htmlLines).toEqual([
+      '<span class="tok-cmt">&lt;!-- first</span>',
+      '<span class="tok-cmt">second --&gt;</span>',
+    ]);
   });
 
   test("renders inline and display LaTeX with KaTeX markup", () => {
