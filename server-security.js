@@ -28,6 +28,7 @@ const PUBLIC_ASSETS = new Set([
   "/index.html",
   "/style.css",
   "/favicon.svg",
+  "/manifest.webmanifest",
   "/head-init.js",
   "/auth-bootstrap.js",
   "/i18n.js",

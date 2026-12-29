@@ -38,7 +38,7 @@ await page.evaluate(()=>{
   const history=new MutationObserver(()=>{});
   history.observe(document.querySelector('[data-turn-id="runtime-turn"]'),{childList:true,subtree:true});
   sync([opening,before,steer,after,final]);
-  if([...stream.children].map(el=>el.textContent.trim()).join('|')!=='Before|Change direction|After'||stream.lastElementChild!==original)
+  if([...stream.children].map(el=>(el.querySelector('.user-message,.message-text')||el).textContent.trim()).join('|')!=='Before|Change direction|After'||stream.lastElementChild!==original)
     throw new Error('A late message should keep its position between existing commentary');
   const updates=new MutationObserver(()=>{});
   updates.observe(stream,{childList:true});

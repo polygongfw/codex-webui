@@ -1,4 +1,4 @@
-import { DEFAULT_PROJECT_THREAD_LIMIT, DEFAULT_TURN_PAGE_SIZE, MAX_THREAD_LIST_PAGES, PROJECT_THREAD_NO_COLLAPSE_LIMIT, PROJECT_THREAD_PAGE_STEP, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, filterAppModels, filterModelsByQuery, getComposerAutocomplete, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState, selectModelState } from './ui-core.js';
+import { DEFAULT_PROJECT_THREAD_LIMIT, DEFAULT_TURN_PAGE_SIZE, MAX_THREAD_LIST_PAGES, PROJECT_THREAD_NO_COLLAPSE_LIMIT, PROJECT_THREAD_PAGE_STEP, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, filterAppModels, filterModelsByQuery, getComposerAutocomplete, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState } from './ui-core.js';
 import { agentMessageText, hasKatexEngine, hasMathSyntax, localDownloadUrl, renderAssistantMarkdown, renderFileMarkdown, renderItemImages, setKatexEngine } from './rendering-core.js';
 import { codexIcon, codexIconNodes, hydrateCodexIcons } from './codex-icons.js';
 import { codexInterfaceMark } from './codex-brand.js';
@@ -168,12 +168,85 @@ function transportSwitchError(){const error=new Error('Bridge transport changed'
 function clearWsFallbackTimer(){clearTimeout(state.wsFallbackTimer);state.wsFallbackTimer=null}
 function rejectWebSocketPending(){for(const pending of state.pending.values()){clearTimeout(pending.timer);pending.reject(transportSwitchError())}state.pending.clear()}
 async function postBridge(path,payload){const response=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload),cache:'no-store'}),data=await response.json().catch(()=>({}));if(!response.ok)throw createBridgeError(data.error||'Codex bridge request failed',data.code);return data}
+const DRAFT_PREFIX='codex-webui-draft:';
+const MAX_DRAFTS=30;
+const MAX_DRAFT_CHARS=50000;
+let draftSaveTimer=0;
+let lastWsActivityAt=Date.now();
+let wsProbeTimer=0;
+let reviewPanelDirty=false;
+function draftKey(threadId=state.active?.id){return DRAFT_PREFIX+(threadId||'__new__')}
+function saveComposerDraft(threadId=state.active?.id){
+  clearTimeout(draftSaveTimer);draftSaveTimer=0;
+  const input=$('#prompt');if(!input)return;
+  const key=draftKey(threadId);
+  const text=input.value;
+  if(!text.trim()&&!state.composerMentions.length){lsRemove(key);return}
+  const payload=JSON.stringify({text:text.slice(0,MAX_DRAFT_CHARS),mentions:state.composerMentions.slice(0,20),ts:Date.now()});
+  if(payload.length>MAX_DRAFT_CHARS*2)return;
+  if(!lsSet(key,payload))return;
+  try{
+    const keys=[];
+    for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&k.startsWith(DRAFT_PREFIX))keys.push(k)}
+    if(keys.length>MAX_DRAFTS){
+      keys.sort((a,b)=>{
+        try{return (JSON.parse(localStorage.getItem(a)||'{}').ts||0)-(JSON.parse(localStorage.getItem(b)||'{}').ts||0)}catch{return 0}
+      });
+      for(const old of keys.slice(0,keys.length-MAX_DRAFTS))localStorage.removeItem(old);
+    }
+  }catch{}
+}
+function scheduleDraftSave(){clearTimeout(draftSaveTimer);draftSaveTimer=setTimeout(()=>saveComposerDraft(),250)}
+function restoreComposerDraft(threadId=state.active?.id){
+  const input=$('#prompt');if(!input||input.value.trim())return;
+  try{
+    const raw=lsGet(draftKey(threadId));if(!raw)return;
+    const saved=JSON.parse(raw);
+    if(typeof saved?.text==='string'&&saved.text.length){
+      input.value=saved.text;
+      state.composerMentions=Array.isArray(saved.mentions)?saved.mentions:[];
+      renderContextTray();
+      resizePrompt();
+    }
+  }catch{}
+}
+function clearComposerDraft(threadId){lsRemove(draftKey(threadId))}
+function probeAndRecoverConnection(){
+  if(navigator.onLine===false){setStatus('error','You are offline');return}
+  if(state.transport==='ws'){
+    const ws=state.ws;
+    if(!ws||ws.readyState>=WebSocket.CLOSING){state.ws=null;connect();return}
+    if(ws.readyState===WebSocket.OPEN){
+      const marker=lastWsActivityAt;
+      try{ws.send(JSON.stringify({type:'ping'}))}catch{fallbackToSse(ws);return}
+      clearTimeout(wsProbeTimer);
+      wsProbeTimer=setTimeout(()=>{
+        if(state.ws===ws&&lastWsActivityAt===marker){
+          ws.onopen=ws.onmessage=ws.onerror=ws.onclose=null;
+          try{ws.close()}catch{}
+          state.ws=null;state.connected=false;connect();
+        }
+      },3500);
+    }
+  }else if(state.transport==='sse'&&state.events?.readyState===EventSource.CLOSED){
+    setStatus('error','Connection lost — reload to reconnect');
+  }
+  for(const ts of Object.values(terminalStates)){
+    if(terminalIsVisible(ts)&&(!ts.ws||ts.ws.readyState>=WebSocket.CLOSING)){ts.reconnectAttempts=0;connectTerminal(ts)}
+  }
+}
 function connectSse(){
   if(state.events)return;
   state.transport='sse';state.connected=false;setStatus('connecting','Connecting to Codex');syncTurnWorkingIndicator();
   const events=new EventSource(withBase('/api/events'));state.events=events;
-  events.onmessage=event=>{try{handle(JSON.parse(event.data))}catch(error){console.error('[codex-webui] SSE message error',error)}};
-  events.onerror=()=>{if(state.events===events){state.connected=false;setStatus('connecting','Connecting to Codex');syncTurnWorkingIndicator()}};
+  events.onmessage=event=>{lastWsActivityAt=Date.now();try{handle(JSON.parse(event.data))}catch(error){console.error('[codex-webui] SSE message error',error)}};
+  events.onerror=()=>{
+    if(state.events!==events)return;
+    state.connected=false;
+    if(events.readyState===EventSource.CLOSED){setStatus('error','Connection lost — reload to reconnect');}
+    else{setStatus('connecting','Connecting to Codex');}
+    syncTurnWorkingIndicator();
+  };
 }
 function fallbackToSse(ws){
   if(state.transport==='sse'||(ws&&state.ws!==ws))return;
@@ -192,6 +265,8 @@ function connect(bridge){
   ws.onopen=()=>{if(state.ws===ws)setStatus('connecting','Connecting to Codex')};
   ws.onmessage=(event)=>{
     if(state.ws!==ws)return;
+    lastWsActivityAt=Date.now();
+    clearTimeout(wsProbeTimer);
     let message;
     try{message=JSON.parse(event.data)}catch{fallback();return}
     clearWsFallbackTimer();
@@ -428,7 +503,7 @@ function settingsPlaceholderRows(page){if(page==='appearance'){const pref=getThe
 function setSettingsPage(page='general-settings',{updateRoute=true}={}){const previous=$('#settingsContent').dataset.page;const selected=normalizeSettingsPage(page),contentPage=['general-settings','profile','keyboard-shortcuts'].includes(selected)?selected:'placeholder';for(const button of document.querySelectorAll('[data-settings-page]'))button.classList.toggle('active',button.dataset.settingsPage===selected);for(const content of document.querySelectorAll('[data-settings-content]'))content.hidden=content.dataset.settingsContent!==contentPage;if(contentPage==='placeholder')renderSettingsPlaceholder(selected);$('#settingsPageTitle').textContent=t(settingsPages[selected].title);$('#settingsContent').dataset.page=selected;if(previous!==selected)revealScene(document.querySelector(`[data-settings-content="${contentPage}"]`),'forward');$('#settingsContent')?.scrollTo({top:0});if(updateRoute&&settingsRoutePage())history.replaceState({...history.state,codexWebuiSettings:true},'',withBase(`/settings/${selected}`))}
 function filterSettingsNavigation(query=''){const normalized=query.trim().toLocaleLowerCase(),clear=$('#clearSettingsSearch');let visible=0;if(clear)clear.hidden=!normalized;for(const group of document.querySelectorAll('[data-settings-group]')){let groupVisible=0;for(const button of group.querySelectorAll('[data-settings-page]')){const pageId=button.dataset.settingsPage||'',english=(settingsPages[pageId]?.title||'').toLocaleLowerCase(),available=button.dataset.settingsAvailable!=='false',matches=!normalized||button.textContent.toLocaleLowerCase().includes(normalized)||english.includes(normalized)||pageId.toLocaleLowerCase().includes(normalized);button.hidden=!available||!matches;if(!button.hidden){groupVisible++;visible++}}group.hidden=groupVisible===0}$('#settingsNavEmpty').hidden=visible!==0}
 function clearSettingsSearch(){const input=$('#settingsSearch');input.value='';filterSettingsNavigation();input.focus()}
-function showSettingsMobileNavigation(){const dialog=$('#settingsDialog');dialog.dataset.mobilePage='false';revealScene(dialog.querySelector('.settings-nav'),'back');requestAnimationFrame(()=>$('#settingsSearch').focus())}
+function showSettingsMobileNavigation(){const dialog=$('#settingsDialog');dialog.dataset.mobilePage='false';revealScene(dialog.querySelector('.settings-nav'),'back');if(!matchMedia('(max-width:480px)').matches)requestAnimationFrame(()=>$('#settingsSearch').focus())}
 function syncSettingsResponsiveLayout(){const mobile=matchMedia('(max-width:480px)').matches;if(mobile===settingsMobileLayout)return;settingsMobileLayout=mobile;const dialog=$('#settingsDialog');if(dialog.open)dialog.dataset.mobilePage=String(mobile)}
 function hideSettings(){const dialog=$('#settingsDialog');if(dialog.open)dialog.close();document.body.classList.remove('settings-open')}
 function closeSettings(){if(settingsRoutePage()){if(typeof history.state?.codexSettingsReturnPath==='string'){history.back();return}history.replaceState({},'',withBase('/'));hideSettings();return}hideSettings()}
@@ -740,9 +815,13 @@ function clearConversationRuntime(){
 function rememberActiveThread(id){if(id)lsSet(ACTIVE_THREAD_STORAGE_KEY,String(id));else lsRemove(ACTIVE_THREAD_STORAGE_KEY)}
 function startNewTask(){
   const wasReading=Boolean(state.active||$('#conversation').getAttribute('aria-busy')==='true');
+  const alreadyNewChat=!state.active;
   threadNavigationRequestGate.next();
   setMobileSidebarOpen(false);
-  resetActiveThreadSync();beginComposerDraft();setActiveTurnId('');rememberActiveThread(null);state.active=null;state.modelDirtyForThread=false;state.composerMentions=[];state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();$('#threadTitle').textContent=t('New task');$('#threadPath').textContent=state.projectless?'':$('#projectPath').textContent;$('#prompt').value='';setPlanMode(false);syncProjectControl();syncSelectedModelFromContext();renderContextTray();renderContextUsage();resizePrompt();if(!$('#summaryPanel').hidden)syncSummaryPanel();showEmpty();if(wasReading)revealScene($('#conversation'),'back');renderThreads();renderSideFiles();$('#prompt').focus()
+  resetActiveThreadSync();
+  if(alreadyNewChat){composerDraftId++;activeUploadController?.abort();clearComposerDraft(null)}
+  else beginComposerDraft();
+  setActiveTurnId('');rememberActiveThread(null);state.active=null;state.modelDirtyForThread=false;state.composerMentions=[];state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();$('#threadTitle').textContent=t('New task');$('#threadPath').textContent=state.projectless?'':$('#projectPath').textContent;$('#prompt').value='';if(!alreadyNewChat)restoreComposerDraft(null);setPlanMode(false);syncProjectControl();syncSelectedModelFromContext();renderContextTray();renderContextUsage();resizePrompt();if(!$('#summaryPanel').hidden)syncSummaryPanel();showEmpty();if(wasReading)revealScene($('#conversation'),'back');renderThreads();renderSideFiles();$('#prompt').focus()
 }
 function useSelectedFolder(){if(!folderBrowse.selected)return;setWorkspace(folderBrowse.selected);$('#folderDialog').close();startNewTask()}
 function useProjectless(){setProjectless();$('#folderDialog').close();startNewTask()}
@@ -1406,7 +1485,21 @@ function placeAgentMessage(el,item,timeline){const commentary=item.phase==='comm
 function imageCwd(item={}){return item.cwd||state.active?.cwd||state.config.defaultCwd||'.'}
 function sideTaskStatus(item,threadId){const agent=item.agentsStates?.[threadId];if(agent?.status)return agent.status;if(item.type==='subAgentActivity')return item.kind==='interrupted'?'interrupted':'running';return item.status==='failed'?'errored':item.status==='completed'?'completed':'running'}
 function updateSideTasks(item){if(item.type==='collabAgentToolCall'){for(const threadId of item.receiverThreadIds||[]){const previous=state.sideTasks.get(threadId)||{};state.sideTasks.set(threadId,{...previous,threadId,prompt:item.prompt||previous.prompt||'',model:item.model||previous.model||'',reasoningEffort:item.reasoningEffort||previous.reasoningEffort||'',status:sideTaskStatus(item,threadId),message:item.agentsStates?.[threadId]?.message||previous.message||''})}}else if(item.type==='subAgentActivity'){const previous=state.sideTasks.get(item.agentThreadId)||{};state.sideTasks.set(item.agentThreadId,{...previous,threadId:item.agentThreadId,agentPath:item.agentPath||previous.agentPath||'',status:sideTaskStatus(item,item.agentThreadId)})}renderSideTasks()}
-function renderSideTasks(){const list=$('#sideTaskList');if(!list)return;list.innerHTML='';for(const task of state.sideTasks.values()){const button=document.createElement('button');button.type='button';button.className='side-task-card';button.dataset.threadId=task.threadId;button.innerHTML=`${codexIcon('messageSquare')}<span class="side-task-copy"><strong>${escapeHtml(task.agentPath||task.model||'Side task')}</strong><small>${escapeHtml(task.message||task.prompt||task.threadId)}</small></span><span class="side-task-status ${escapeHtml(task.status||'running')}">${escapeHtml(task.status||'running')}</span>`;button.onclick=async()=>{button.disabled=true;button.setAttribute('aria-busy','true');await openThread(task.threadId,{id:task.threadId,name:task.agentPath||task.model||'Side task',preview:task.prompt||task.message||'',cwd:state.active?.cwd||state.config.defaultCwd,source:'local',sideTask:true});if(button.isConnected){button.disabled=false;button.removeAttribute('aria-busy')}};list.append(button)}if(!state.sideTasks.size)list.innerHTML='<div class="side-task-empty">Side tasks started by this chat will appear here.</div>';const summary=$('#summarySideTasks');if(summary)summary.textContent=state.sideTasks.size?`${state.sideTasks.size} side task${state.sideTasks.size===1?'':'s'}`:'No side tasks'}
+function ensureMessageActions(el,kind){
+  let bar=el.querySelector(':scope > .msg-actions');
+  if(kind==='commentary'){bar?.remove();return}
+  if(bar)return;
+  bar=document.createElement('div');
+  bar.className=`msg-actions msg-actions-${kind}`;
+  bar.setAttribute('data-i18n-ui','');
+  if(kind==='user'){
+    bar.innerHTML='<button type="button" class="msg-action-btn" data-copy-message data-i18n-ui aria-label="Copy">Copy</button><button type="button" class="msg-action-btn" data-reuse-prompt data-i18n-ui aria-label="Reuse prompt">Reuse prompt</button>';
+  }else{
+    bar.innerHTML='<button type="button" class="msg-action-btn" data-copy-message data-i18n-ui aria-label="Copy">Copy</button>';
+  }
+  el.append(bar);
+}
+function renderSideTasks(){const list=$('#sideTaskList');if(!list)return;list.innerHTML='';for(const task of state.sideTasks.values()){const button=document.createElement('button');button.type='button';button.className='side-task-card';button.dataset.threadId=task.threadId;const st=task.status||'running';button.innerHTML=`${codexIcon('messageSquare')}<span class="side-task-copy"><strong>${escapeHtml(task.agentPath||task.model||'Side task')}</strong><small>${escapeHtml(task.message||task.prompt||task.threadId)}</small></span><span class="side-task-status ${escapeHtml(st)}" data-i18n-ui>${escapeHtml(st)}</span>`;button.onclick=async()=>{button.disabled=true;button.setAttribute('aria-busy','true');await openThread(task.threadId,{id:task.threadId,name:task.agentPath||task.model||'Side task',preview:task.prompt||task.message||'',cwd:state.active?.cwd||state.config.defaultCwd,source:'local',sideTask:true});if(button.isConnected){button.disabled=false;button.removeAttribute('aria-busy')}};list.append(button)}if(!state.sideTasks.size)list.innerHTML='<div class="side-task-empty">Side tasks started by this chat will appear here.</div>';const summary=$('#summarySideTasks');if(summary)summary.textContent=state.sideTasks.size?`${state.sideTasks.size} side task${state.sideTasks.size===1?'':'s'}`:'No side tasks'}
 function upsertItem(item,turnId,root=$('#conversation'),live=true,steering){
   if(item.type==='reasoning'){
     const previous=state.activityItems.get(turnId)?.get(String(item.id));
@@ -1449,8 +1542,9 @@ function upsertItem(item,turnId,root=$('#conversation'),live=true,steering){
   if(item.type==='userMessage'){
     if(steering!==undefined&&steering!==(el.parentElement!==root))placeUserMessage(el,turnId,root,steering);
     el.querySelector('.user-message').textContent=textFromInput(item.content);
+    ensureMessageActions(el,'user');
   }
-  if(item.type==='agentMessage'){const timeline=ensureTurnTimeline(turnId,root),body=el.querySelector('.message-text'),text=agentMessageText(item,body.dataset.raw??''),cwd=imageCwd(item);placeAgentMessage(el,item,timeline);body.dataset.raw=text;maybeLoadKatex(text);body.innerHTML=renderAssistantMarkdown(text,{cwd})+renderItemImages(item,{cwd,className:'message-image-grid structured-message-images',excludeText:text});syncWorkedForDivider(turnId)}
+  if(item.type==='agentMessage'){const timeline=ensureTurnTimeline(turnId,root),body=el.querySelector('.message-text'),text=agentMessageText(item,body.dataset.raw??''),cwd=imageCwd(item);placeAgentMessage(el,item,timeline);body.dataset.raw=text;maybeLoadKatex(text);body.innerHTML=renderAssistantMarkdown(text,{cwd})+renderItemImages(item,{cwd,className:'message-image-grid structured-message-images',excludeText:text});ensureMessageActions(el,item.phase==='commentary'?'commentary':'assistant');syncWorkedForDivider(turnId)}
   if(item.type==='imageGeneration'){const html=renderItemImages(item,{cwd:imageCwd(item),className:'generated-image-grid'});el.innerHTML=html||`<div class="generated-image-pending ${item.status==='inProgress'?'loading-shimmer':''}">${item.status==='failed'?'Image generation failed':'Generating image'}</div>`}
   if(item.type==='fileChange'){for(const ch of item.changes||[]){const path=ch.path||ch.filePath||'Changed file';state.changes.set(path,ch)}syncTurnReviewFromItems(turnId);renderChanges()}
   if(item.type==='collabAgentToolCall'||item.type==='subAgentActivity')updateSideTasks(item)
@@ -1550,23 +1644,46 @@ function syncTurnReviewFromItems(turnId){const items=state.activityItems.get(tur
 function saveReviewPreferences(){lsSet('codex-webui-review-preferences',JSON.stringify(reviewPreferences))}
 function reviewLineHtml(line){if(!line)return '<div class="review-line empty"><span class="review-sign"></span><code></code></div>';return `<div class="review-line ${line.type}"><span class="review-sign">${line.type==='add'?'+':line.type==='delete'?'−':' '}</span><code>${escapeHtml(line.text)}</code></div>`}
 function reviewHunkHtml(hunk){if(reviewPreferences.mode==='split'){return `<div class="review-split-lines">${splitDiffHunk(hunk).map(row=>`<div class="review-split-row"><div class="review-side old">${reviewLineHtml(row.left)}</div><div class="review-side new">${reviewLineHtml(row.right)}</div></div>`).join('')}</div>`}return `<div class="review-lines">${hunk.lines.map(reviewLineHtml).join('')}</div>`}
-function syncReviewControls(review){const patchState=getReviewPatchState(review);const has=!!review?.hasChanges;$('#reviewMode').disabled=!has;$('#reviewWrap').disabled=!has;$('#reviewExpand').disabled=!has;$('#reviewPatch').disabled=!has||!state.active?.id||!review?.turnId;$('#reviewMode').title=reviewPreferences.mode==='unified'?'Switch to split diff':'Switch to unified diff';$('#reviewWrap').title=reviewPreferences.wrap?'Disable word wrap':'Enable word wrap';$('#reviewExpand').title=reviewPreferences.expanded?'Collapse all diffs':'Expand all diffs';$('#reviewPatch').title=patchState==='undo'?'Undo changes':'Reapply changes';$('#reviewPatch').innerHTML=fastIcon(patchState==='undo'?'undo':'redo')}
-function renderChanges(){const list=$('#changeList'),review=state.activeReview||[...state.turnDiffs.values()].at(-1)||null,reviewVisible=document.body.classList.contains('side-panel-open')&&!$('#reviewPanelContent').hidden;document.body.classList.toggle('review-split-open',reviewVisible&&reviewPreferences.mode==='split'&&!!review?.hasChanges&&innerWidth>1200);list.dataset.mode=reviewPreferences.mode;list.classList.toggle('wrap',reviewPreferences.wrap);if(review?.hasChanges){$('#changeCount').textContent=review.fileCount;$('#changeSummary').textContent=`${review.fileCount} changed file${review.fileCount===1?'':'s'}`;$('#reviewStats').innerHTML=`<span class="plus">+${review.linesAdded}</span><span class="minus">−${review.linesDeleted}</span>`;list.innerHTML='';for(const file of review.files){const section=document.createElement('section');section.className='review-file';section.dataset.path=file.path;section.innerHTML=`<button class="review-file-head" aria-expanded="${reviewPreferences.expanded}">${fastIcon('chevronDown','review-chevron')}<span class="review-file-name">${escapeHtml(shortPath(file.path))}</span><span class="review-file-stats"><span class="plus">+${file.linesAdded}</span><span class="minus">−${file.linesDeleted}</span></span></button><div class="review-hunks"${reviewPreferences.expanded?'':' hidden'}></div>`;const body=section.querySelector('.review-hunks');for(const hunk of file.hunks){const h=document.createElement('div');h.className='review-hunk';h.innerHTML=`<div class="review-hunk-head">${escapeHtml(hunk.header)}</div>${reviewHunkHtml(hunk)}`;body.append(h)}section.querySelector('.review-file-head').onclick=e=>{const open=e.currentTarget.getAttribute('aria-expanded')==='true';e.currentTarget.setAttribute('aria-expanded',String(!open));body.hidden=open};list.append(section)}syncReviewControls(review);return}$('#reviewStats').textContent='';$('#changeCount').textContent=state.changes.size;$('#changeSummary').textContent=state.changes.size?`${state.changes.size} changed file${state.changes.size===1?'':'s'}`:'No changes yet';list.innerHTML='';for(const [path,ch] of state.changes){const el=document.createElement('div');el.className='change-item';el.innerHTML=`<div class="change-path">${icons.file}<span>${escapeHtml(shortPath(path))}</span></div><div class="change-stats"><span class="plus">+${ch.additions||0}</span> <span class="minus">−${ch.deletions||0}</span></div>`;list.append(el)}if(!state.changes.size)list.innerHTML='<div class="panel-empty">Changes made by Codex will appear here.</div>';syncReviewControls(null)}
+function syncReviewControls(review){const patchState=getReviewPatchState(review);const has=!!review?.hasChanges;$('#reviewMode').disabled=!has||innerWidth<=720;$('#reviewWrap').disabled=!has;$('#reviewExpand').disabled=!has;$('#reviewPatch').disabled=!has||!state.active?.id||!review?.turnId;$('#reviewMode').title=reviewPreferences.mode==='unified'?'Switch to split diff':'Switch to unified diff';$('#reviewWrap').title=reviewPreferences.wrap?'Disable word wrap':'Enable word wrap';$('#reviewExpand').title=reviewPreferences.expanded?'Collapse all diffs':'Expand all diffs';$('#reviewPatch').title=patchState==='undo'?'Undo changes':'Reapply changes';$('#reviewPatch').innerHTML=fastIcon(patchState==='undo'?'undo':'redo')}
+function renderChanges(force=false){
+  const list=$('#changeList'),review=state.activeReview||[...state.turnDiffs.values()].at(-1)||null,reviewVisible=document.body.classList.contains('side-panel-open')&&!$('#reviewPanelContent').hidden;
+  if(!force&&!reviewVisible){
+    reviewPanelDirty=true;
+    const count=review?.hasChanges?review.fileCount:state.changes.size;
+    $('#changeCount').textContent=count;
+    document.body.classList.remove('review-split-open');
+    return;
+  }
+  reviewPanelDirty=false;
+  const effectiveMode=innerWidth<=720?'unified':reviewPreferences.mode;
+  document.body.classList.toggle('review-split-open',reviewVisible&&effectiveMode==='split'&&!!review?.hasChanges&&innerWidth>1200);
+  list.dataset.mode=effectiveMode;list.classList.toggle('wrap',reviewPreferences.wrap);if(review?.hasChanges){$('#changeCount').textContent=review.fileCount;$('#changeSummary').textContent=`${review.fileCount} changed file${review.fileCount===1?'':'s'}`;$('#reviewStats').innerHTML=`<span class="plus">+${review.linesAdded}</span><span class="minus">−${review.linesDeleted}</span>`;list.innerHTML='';for(const file of review.files){const section=document.createElement('section');section.className='review-file';section.dataset.path=file.path;section.innerHTML=`<button class="review-file-head" aria-expanded="${reviewPreferences.expanded}">${fastIcon('chevronDown','review-chevron')}<span class="review-file-name">${escapeHtml(shortPath(file.path))}</span><span class="review-file-stats"><span class="plus">+${file.linesAdded}</span><span class="minus">−${file.linesDeleted}</span></span></button><div class="review-hunks"${reviewPreferences.expanded?'':' hidden'}></div>`;const body=section.querySelector('.review-hunks');for(const hunk of file.hunks){const h=document.createElement('div');h.className='review-hunk';h.innerHTML=`<div class="review-hunk-head">${escapeHtml(hunk.header)}</div>${reviewHunkHtml(hunk)}`;body.append(h)}section.querySelector('.review-file-head').onclick=e=>{const open=e.currentTarget.getAttribute('aria-expanded')==='true';e.currentTarget.setAttribute('aria-expanded',String(!open));body.hidden=open};list.append(section)}syncReviewControls(review);return}$('#reviewStats').textContent='';$('#changeCount').textContent=state.changes.size;$('#changeSummary').textContent=state.changes.size?`${state.changes.size} changed file${state.changes.size===1?'':'s'}`:'No changes yet';list.innerHTML='';for(const [path,ch] of state.changes){const el=document.createElement('div');el.className='change-item';el.innerHTML=`<div class="change-path">${icons.file}<span>${escapeHtml(shortPath(path))}</span></div><div class="change-stats"><span class="plus">+${ch.additions||0}</span> <span class="minus">−${ch.deletions||0}</span></div>`;list.append(el)}if(!state.changes.size)list.innerHTML='<div class="panel-empty">Changes made by Codex will appear here.</div>';syncReviewControls(null)}
 async function applyActiveReviewPatch(){const review=state.activeReview,threadId=state.active?.id,generation=activeThreadSyncGeneration;if(!review?.turnId||!threadId)return;const action=getReviewPatchState(review),button=$('#reviewPatch');button.disabled=true;button.innerHTML=fastIcon('loaderCircle','review-loading');try{const response=await fetch(withBase('/api/review/patch'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({threadId,turnId:review.turnId,action})}),result=await response.json();if(!response.ok)throw new Error(result.error||'Review patch failed');setReviewPatchState(threadId,review.turnId,action==='undo'?'reapply':'undo');if(generation===activeThreadSyncGeneration&&state.active?.id===threadId)toast(action==='undo'?'Changes reverted':'Changes reapplied')}catch(error){if(generation===activeThreadSyncGeneration&&state.active?.id===threadId)toast(error.message)}finally{if(generation===activeThreadSyncGeneration&&state.active?.id===threadId)syncReviewControls(state.activeReview)}}
 function applyTerminalInteraction(p){const itemId=String(p.itemId),current=state.activityItems.get(p.turnId)?.get(itemId);if(current?.type!=='commandExecution')return;let buffer=current.terminalInputBuffer||'',commands=[];for(const char of String(p.stdin||'')){if(char==='\r'||char==='\n'){const command=buffer.trim();if(command)commands.push(command);buffer='';continue}if(char==='\u0003'){buffer='';continue}if(char==='\b'||char==='\u007f'){buffer=buffer.slice(0,-1);continue}buffer+=char}const actions=[...(current.commandActions||[]),...commands.map(command=>({type:'unknown',command}))];upsertItem({...current,status:'inProgress',terminalInputBuffer:buffer,commandActions:actions},p.turnId)}
 
 const pendingMessageDeltas=new Map();
 let messageDeltaRaf=0;
+let messageDeltaTimer=0;
+let lastMessageFlushAt=0;
+const MESSAGE_DELTA_MIN_INTERVAL_MS=32;
 function flushMessageDeltas(){
   messageDeltaRaf=0;
+  clearTimeout(messageDeltaTimer);messageDeltaTimer=0;
+  lastMessageFlushAt=performance.now();
   for(const [itemId,entry] of pendingMessageDeltas){
     const el=state.items.get(itemId);
     const body=el?.querySelector('.message-text');
     if(!body)continue;
     const raw=body.dataset.raw||'';
     maybeLoadKatex(raw);
+    const scrollPositions=[...body.querySelectorAll('pre.code-block code')].map(c=>c.scrollLeft);
     const existingImages=body.querySelector('.structured-message-images')?.outerHTML||'';
     body.innerHTML=renderAssistantMarkdown(raw,{cwd:entry.cwd})+existingImages;
+    if(scrollPositions.some(v=>v>0)){
+      const nextCodes=body.querySelectorAll('pre.code-block code');
+      scrollPositions.forEach((left,i)=>{if(left>0&&nextCodes[i])nextCodes[i].scrollLeft=left});
+    }
+    if(el.dataset.localConversationCommentary===undefined)ensureMessageActions(el,'assistant');
   }
   pendingMessageDeltas.clear();
   const root=$('#conversation');
@@ -1575,7 +1692,13 @@ function flushMessageDeltas(){
 }
 function scheduleMessageDeltaRender(itemId,cwd){
   pendingMessageDeltas.set(itemId,{cwd});
-  if(!messageDeltaRaf)messageDeltaRaf=requestAnimationFrame(flushMessageDeltas);
+  if(messageDeltaRaf||messageDeltaTimer)return;
+  const elapsed=performance.now()-lastMessageFlushAt;
+  if(elapsed>=MESSAGE_DELTA_MIN_INTERVAL_MS){
+    messageDeltaRaf=requestAnimationFrame(flushMessageDeltas);
+  }else{
+    messageDeltaTimer=setTimeout(()=>{messageDeltaTimer=0;if(!messageDeltaRaf)messageDeltaRaf=requestAnimationFrame(flushMessageDeltas)},MESSAGE_DELTA_MIN_INTERVAL_MS-elapsed);
+  }
 }
 const pendingFileChangeDeltas=new Map();
 let fileChangeDeltaRaf=0;
@@ -1711,12 +1834,24 @@ function onNotification(method,p){
   }
   else if(method==='error')toast(p.error?.message||p.message||'Codex error');
 }
+const pendingReasoningDeltas=new Map();
+let reasoningDeltaRaf=0;
+function flushReasoningDeltas(){
+  reasoningDeltaRaf=0;
+  for(const [,entry] of pendingReasoningDeltas){
+    upsertItem(entry.item,entry.turnId);
+  }
+  pendingReasoningDeltas.clear();
+  scrollBottom();
+}
 function upsertReasoningDelta(p,field){
-  const itemId=String(p.itemId),items=state.activityItems.get(p.turnId),current=items?.get(itemId);
+  const itemId=String(p.itemId),key=`${p.turnId}\0${itemId}`;
+  const queued=pendingReasoningDeltas.get(key)?.item;
+  const current=queued||state.activityItems.get(p.turnId)?.get(itemId);
   const item=current?.type==='reasoning'?{...current,status:'inProgress'}:{id:itemId,type:'reasoning',status:'inProgress',summary:[],content:[]};
   if(field){const index=field==='summary'?(p.summaryIndex??0):(p.contentIndex??0),parts=Array.isArray(item[field])?[...item[field]]:[];while(parts.length<=index)parts.push('');parts[index]=(parts[index]||'')+(p.delta||'');item[field]=parts}
-  upsertItem(item,p.turnId);
-  scrollBottom();
+  pendingReasoningDeltas.set(key,{item,turnId:p.turnId});
+  if(!reasoningDeltaRaf)reasoningDeltaRaf=requestAnimationFrame(flushReasoningDeltas);
 }
 function setApprovalWaiting(group,itemId,waiting){if(!group)return;const row=itemId?group.querySelector(`[data-item-id="${CSS.escape(itemId)}"]`):null,summary=group.querySelector('.activity-summary-copy');group.classList.toggle('waiting-approval',waiting);if(waiting){summary.textContent='Waiting for approval';summary.classList.remove('loading-shimmer');if(row){row.querySelector('.activity-name')?.classList.remove('loading-shimmer');state.motion.get(row)?.pause()}}else{if(row){row.querySelector('.activity-name')?.classList.add('loading-shimmer');const clip=state.motion.get(row),holder=row.querySelector('.activity-motion');if(clip)clip.play();else if(holder&&!reducedMotion.matches)mountMotion(row,holder.dataset.animation)}updateActivitySummary(group)}}
 function approvalIcon(kind){return kind==='network'?fastIcon('globe'):kind==='patch'?fastIcon('fileDiff'):kind==='permission'?fastIcon('shield'):fastIcon('terminal')}
@@ -1799,10 +1934,10 @@ function pruneRemovedMentions(){
     renderContextTray();
   }
 }
-function renderContextTray(){const tray=$('#composerContextTray');tray.innerHTML='';for(const mention of state.composerMentions){const chip=document.createElement('div');chip.className='composer-context-chip';chip.dataset.contextId=mention.id;chip.innerHTML=`${fastIcon(mention.icon||'file')}<span>${escapeHtml(mention.title)}</span><button type="button" aria-label="Remove ${escapeHtml(mention.title)}">${fastIcon('x')}</button>`;chip.querySelector('button').onclick=()=>{const input=$('#prompt'),token=mentionTokenValue(mention);input.value=removeMentionFromText(input.value,token);state.composerMentions=state.composerMentions.filter(item=>item.id!==mention.id);renderContextTray();resizePrompt();input.focus()};tray.append(chip)}tray.hidden=!state.composerMentions.length;syncComposerMenuOffset()}
+function renderContextTray(){const tray=$('#composerContextTray');tray.innerHTML='';for(const mention of state.composerMentions){const chip=document.createElement('div');chip.className='composer-context-chip';chip.dataset.contextId=mention.id;chip.innerHTML=`${fastIcon(mention.icon||'file')}<span>${escapeHtml(mention.title)}</span><button type="button" aria-label="Remove ${escapeHtml(mention.title)}">${fastIcon('x')}</button>`;chip.querySelector('button').onclick=()=>{const input=$('#prompt'),token=mentionTokenValue(mention);input.value=removeMentionFromText(input.value,token);state.composerMentions=state.composerMentions.filter(item=>item.id!==mention.id);renderContextTray();resizePrompt();scheduleDraftSave();input.focus()};tray.append(chip)}tray.hidden=!state.composerMentions.length;syncComposerMenuOffset()}
 function clearAutocompleteToken(match){const input=$('#prompt');if(!match)return;const before=input.value.slice(0,match.start),after=input.value.slice(match.end).replace(/^[ \t]+/,'');input.value=(before+after).replace(/^\r?\n/,'');input.setSelectionRange(before.length,before.length);resizePrompt()}
 function selectComposerAutocomplete(index=autocompleteState.selected){const item=autocompleteState.items[index],match=autocompleteState.match;if(!item||!match)return;const id=item.id;if(item.source==='action'&&id==='choose-project'){closeComposerAutocomplete();openFolderPicker()}else if(item.source==='file'||item.source==='folder'){applyAutocompleteToken(match,`@${item.path}`);if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item});renderContextTray();closeComposerAutocomplete()}else if(item.source==='task'){applyAutocompleteToken(match,`@${item.title}`);if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item});renderContextTray();closeComposerAutocomplete()}else{if(id==='init')applyAutocompleteToken(match,'/init');else clearAutocompleteToken(match);closeComposerAutocomplete();if(id==='plan'){setPlanMode(!state.planMode)}else if(id==='model'||id==='reasoning'){openModelMenu()}else if(id==='project'){openFolderPicker()}else if(id==='mcp'){toast(t('MCP status requires the native desktop status surface.'))}else if(id==='compact'){toast(t('Compact requires the native desktop command bridge.'))}else if(id==='status'){toast(state.active?.id?`Task ${state.active.id}`:'No active task')}}requestAnimationFrame(()=>$('#prompt').focus())}
-function handlePromptInput(){resizePrompt();pruneRemovedMentions();updateComposerAutocomplete()}
+function handlePromptInput(){resizePrompt();pruneRemovedMentions();updateComposerAutocomplete();scheduleDraftSave()}
 function handlePromptKeydown(event) {
   // Some browsers report an IME key as 229 at the composition boundary.
   if (event.isComposing || event.keyCode === 229) return;
@@ -1947,6 +2082,8 @@ async function forkAndContinueLockedThread() {
     if (chosenEffort) turnParams.effort = chosenEffort;
     await rpc('turn/start', turnParams);
     if (postForkChanged()) return;
+    clearComposerDraft(originThreadId);
+    clearComposerDraft(forked.id);
     if (chosenModel) state.active.model = chosenModel;
     state.active.reasoningEffort = chosenEffort ?? (selectedModel()?.defaultReasoningEffort || null);
     state.modelDirtyForThread = false;
@@ -1979,6 +2116,7 @@ let composerDraftId = 0;
 let activeUploadController = null;
 
 function beginComposerDraft() {
+  saveComposerDraft();
   composerDraftId++;
   activeUploadController?.abort();
 }
@@ -2107,6 +2245,7 @@ async function submitPrompt(event){
       const steer=async(id,forceResume=false)=>{
         if(forceResume||state.active?.canAcceptDirectInput!==true){await resumeActiveThread();resumed=true;if(originChanged())throw createBridgeError('Turn recovery superseded by navigation',NO_ACTIVE_TURN)}
         await rpc('turn/steer',{threadId:originThreadId,expectedTurnId:id,input:[{type:'text',text}]});
+        clearComposerDraft(originThreadId);
         if(!originChanged()){hideThreadLockBanner();scheduleActiveThreadSync(0)}
       };
       try{await steer(turnId);return}catch(error){
@@ -2155,6 +2294,8 @@ async function submitPrompt(event){
     if(chosenModel)turnParams.model=chosenModel;
     if(chosenEffort)turnParams.effort=chosenEffort;
     await rpc('turn/start',turnParams);
+    clearComposerDraft(originThreadId);
+    clearComposerDraft(targetThreadId);
     if(state.active?.id===targetThreadId&&!originChanged()){
       if(chosenModel)state.active.model=chosenModel;
       state.active.reasoningEffort=chosenEffort??(selectedModel()?.defaultReasoningEffort||null);
@@ -2166,7 +2307,8 @@ async function submitPrompt(event){
     if(bridgeErrorCode(error)===THREAD_ACTIVE_WRITER&&originThreadId&&!originChanged()){
       showThreadLockBanner({threadId:originThreadId,text,mentions,model:chosenModel,effort:chosenEffort});
     }
-    if(!error?.silentTransportSwitch)toast(t(threadInputErrorMessage(error)),5200);
+    if(error?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
+    else toast(t(threadInputErrorMessage(error)),5200);
   }finally{
     submittingPrompt=false;
   }
@@ -2473,8 +2615,9 @@ function syncComposerMenuOffset(){
     // does not push position:fixed menus behind the soft keyboard.
     const topAnchor=dockRect&&dockRect.top<rect.top?dockRect.top:rect.top;
     const bottom=Math.max(12,Math.round(innerHeight-topAnchor+8));
+    const vvOffset=window.visualViewport?.offsetTop||0;
     root.style.setProperty('--composer-menu-bottom',`${bottom}px`);
-    root.style.setProperty('--composer-top-y',`${Math.round(rect.top)}px`);
+    root.style.setProperty('--composer-top-y',`${Math.round(rect.top-vvOffset)}px`);
     const pickerRect=$('#modelPicker')?.getBoundingClientRect();
     if(pickerRect&&pickerRect.height>0){
       root.style.setProperty('--picker-menu-bottom',`${Math.max(36,Math.round(pickerRect.bottom-rect.top+8))}px`);
@@ -2497,7 +2640,7 @@ function syncSummaryPanel(){const workspace=state.projectless?'No project':($('#
 function overlayPanelsEnabled(){return matchMedia('(max-width:1200px)').matches}
 function setOverlayBackgroundInert(inert){
   $('.topbar').inert=inert;
-  $('#sidebar').inert=inert||(document.documentElement.classList.contains('mobile-device')&&!document.body.classList.contains('mobile-sidebar-open'));
+  $('#sidebar').inert=inert||(isOverlaySidebarMode()&&!document.body.classList.contains('mobile-sidebar-open'));
   const contentInert=inert||document.body.classList.contains('mobile-sidebar-open');
   $('.conversation-shell').inert=contentInert;
   $('.bottom-panel').inert=contentInert||$('.bottom-panel').hidden;
@@ -2513,7 +2656,7 @@ function finishBrowserLoad(requestId){if(requestId!==browserState.loadRequest)re
 function navigateBrowser(value,{push=true}={}){const result=normalizeBrowserUrl(value);if(result.error){const frame=$('#browserFrame');frame.hidden=true;frame.removeAttribute('src');showBrowserNotice('Invalid address',result.error);$('#browserUrl').setAttribute('aria-invalid','true');return false}const url=result.url;$('#browserUrl').removeAttribute('aria-invalid');$('#browserUrl').value=url;if(push&&browserState.history[browserState.index]!==url){browserState.history=browserState.history.slice(0,browserState.index+1);browserState.history.push(url);browserState.index=browserState.history.length-1}const requestId=++browserState.loadRequest,frame=$('#browserFrame');clearTimeout(browserState.loadTimer);$('#browserEmpty').hidden=true;$('#browserNotice').hidden=true;$('#browserLoading').hidden=false;frame.hidden=false;frame.setAttribute('sandbox',browserSandboxFor(url,location.href));beginPending($('#browserFrameShell'));setBrowserStatus('Loading page...','loading');updateBrowserControls();frame.onload=()=>finishBrowserLoad(requestId);frame.onerror=()=>requestId===browserState.loadRequest&&showBrowserNotice('Page could not be loaded','The site did not complete the embedded request. Open it externally to continue.');frame.src=url;browserState.loadTimer=setTimeout(()=>{if(requestId===browserState.loadRequest)showBrowserNotice('Page may have blocked embedding','This site did not finish loading in the panel. It may block embedded browsers; you can open it externally instead.')},10000);return true}
 function moveBrowserHistory(delta){const next=browserState.index+delta;if(next<0||next>=browserState.history.length)return;if(navigateBrowser(browserState.history[next],{push:false}))browserState.index=next;updateBrowserControls()}
 function openBrowserPanel(){const tab=$('#utilityTab');tab.textContent='Browser';tab.dataset.sidePanelTab='browser';tab.hidden=false;setSidePanelOpen(true,false);setSidePanelView('browser','Browser');updateBrowserControls();if(browserState.index<0&&!overlayPanelsEnabled())requestAnimationFrame(()=>$('#browserUrl').focus())}
-function setSidePanelView(view,title){const launcher=view==='launcher',review=view==='review',files=view==='files',browser=view==='browser',terminal=view==='terminal',sideTask=view==='side-task';$('#sidePanelLauncher').hidden=!launcher;$('#reviewPanelContent').hidden=!review;$('#browserPanel').hidden=!browser;$('#sideTerminalPanel').hidden=!terminal;$('#sideTaskPanel').hidden=!sideTask;$('#filesPanel').hidden=!files;for(const tab of document.querySelectorAll('.side-panel-tab')){const selected=tab.dataset.sidePanelTab===view;tab.classList.toggle('active',selected);tab.setAttribute('aria-selected',String(selected))}$('#newTab').hidden=false;if(review)$('#reviewTab').hidden=false;if(files||browser||terminal||sideTask)$('#utilityTab').hidden=false;$('#sidePanelTitle').textContent=title||(launcher?'New tab':review?'Review':$('#utilityTab').textContent);renderChanges();if(files)renderSideFiles(false);if(terminal)requestAnimationFrame(()=>{initializeTerminal(terminalStates.side);fitTerminal(terminalStates.side);terminalStates.side.term?.focus()});if(sideTask)renderSideTasks();if(overlayPanelsEnabled()&&document.body.classList.contains('side-panel-open'))requestAnimationFrame(()=>$('#closeSidePanel').focus())}
+function setSidePanelView(view,title){const launcher=view==='launcher',review=view==='review',files=view==='files',browser=view==='browser',terminal=view==='terminal',sideTask=view==='side-task';$('#sidePanelLauncher').hidden=!launcher;$('#reviewPanelContent').hidden=!review;$('#browserPanel').hidden=!browser;$('#sideTerminalPanel').hidden=!terminal;$('#sideTaskPanel').hidden=!sideTask;$('#filesPanel').hidden=!files;for(const tab of document.querySelectorAll('.side-panel-tab')){const selected=tab.dataset.sidePanelTab===view;tab.classList.toggle('active',selected);tab.setAttribute('aria-selected',String(selected))}$('#newTab').hidden=false;if(review)$('#reviewTab').hidden=false;if(files||browser||terminal||sideTask)$('#utilityTab').hidden=false;$('#sidePanelTitle').textContent=title||(launcher?'New tab':review?'Review':$('#utilityTab').textContent);renderChanges(review&&reviewPanelDirty);if(files)renderSideFiles(false);if(terminal)requestAnimationFrame(()=>{initializeTerminal(terminalStates.side);fitTerminal(terminalStates.side);terminalStates.side.term?.focus()});if(sideTask)renderSideTasks();if(overlayPanelsEnabled()&&document.body.classList.contains('side-panel-open'))requestAnimationFrame(()=>$('#closeSidePanel').focus())}
 function openReviewPanel(review=null){state.activeReview=review||[...state.turnDiffs.values()].at(-1)||state.activeReview;setSidePanelOpen(true,false);setSidePanelView('review','Review')}
 let sideFilesRoot;
 let sideFilesController;
@@ -2552,8 +2695,18 @@ async function loadFileTreeLevel(container,root,path,signal){
     for(const file of files){
       const link=document.createElement('a');
       link.className='files-tree-row files-tree-file';
-      link.href=localDownloadUrl(file.path,root);
+      const url=localDownloadUrl(file.path,root);
+      link.href=url;
       link.download=file.name;
+      if(/\.(?:png|jpe?g|webp|gif|svg)$/i.test(file.name)){
+        link.dataset.imageSrc=url;
+        link.dataset.imageTitle=file.name;
+        link.dataset.imagePath=file.path;
+      }else if(!/\.(?:zip|tar|gz|7z|rar|exe|dll|so|dylib|bin|pdf|docx?|xlsx?|pptx?|mp[34]|mov|avi|wav|flac|woff2?|ttf|otf|sqlite|db|dmg|iso|apk)$/i.test(file.name)){
+        link.dataset.filePreview=url;
+        link.dataset.fileDownload=file.path;
+        if(/\.(?:md|markdown)$/i.test(file.name))link.setAttribute('data-file-markdown','');
+      }
       link.innerHTML=`${codexIcon('file')}<span>${escapeHtml(file.name)}</span>`;
       entries.append(link);
     }
@@ -3022,8 +3175,11 @@ function refreshLocalizedRuntime(){
   $('#languageSelect').value=i18n.preference;
   if($('#themeSelect'))$('#themeSelect').value=getThemePreference();
   if($('#browserUrl'))$('#browserUrl').placeholder=t('Enter URL');
-  for(const btn of document.querySelectorAll('[data-copy-code]')){
+  for(const btn of document.querySelectorAll('[data-copy-code],[data-copy-message]')){
     if(!btn.dataset.copied){btn.textContent=t('Copy');btn.setAttribute('aria-label',t('Copy'))}
+  }
+  for(const btn of document.querySelectorAll('[data-reuse-prompt]')){
+    btn.textContent=t('Reuse prompt');btn.setAttribute('aria-label',t('Reuse prompt'));
   }
   if(!state.active)$('#threadTitle').textContent=t('New task');
   if(!folderBrowse.selected)$('#folderSelection').textContent=t('No folder selected');
@@ -3035,9 +3191,6 @@ function refreshLocalizedRuntime(){
 }
 i18n.subscribe(refreshLocalizedRuntime);
 i18n.subscribe(renderAccountUsage);
-document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState==='visible')scheduleAccountUsageRefresh();
-});
 refreshLocalizedRuntime();
 const copyButtonTimers=new WeakMap();
 function legacyCopyText(text){
@@ -3065,7 +3218,7 @@ $('#toggleSidePanel').onclick=()=>setSidePanelOpen($('#sidePanel').hidden);$('#t
   const target=event.target instanceof Element?event.target:null;
   const copyBtn=target?.closest('[data-copy-code]');
   if(copyBtn){
-    const code=copyBtn.parentElement?.querySelector('code')?.textContent||'';
+    const code=copyBtn.closest('pre')?.querySelector('code')?.textContent||'';
     copyTextWithFallback(code).then(ok=>{
       clearTimeout(copyButtonTimers.get(copyBtn));
       copyBtn.dataset.copied=ok?'true':'false';
@@ -3076,6 +3229,37 @@ $('#toggleSidePanel').onclick=()=>setSidePanelOpen($('#sidePanel').hidden);$('#t
         copyBtn.textContent=t('Copy');
       },1600));
     });
+    return;
+  }
+  const copyMsgBtn=target?.closest('[data-copy-message]');
+  if(copyMsgBtn){
+    const msgWrap=copyMsgBtn.closest('.user-turn,.assistant-response');
+    const raw=msgWrap?.classList.contains('user-turn')
+      ? (msgWrap.querySelector('.user-message')?.textContent||'')
+      : (msgWrap?.querySelector('.message-text')?.dataset.raw||msgWrap?.querySelector('.message-text')?.textContent||'');
+    copyTextWithFallback(raw).then(ok=>{
+      clearTimeout(copyButtonTimers.get(copyMsgBtn));
+      copyMsgBtn.dataset.copied=ok?'true':'false';
+      copyMsgBtn.textContent=t(ok?'Copied':'Copy failed');
+      copyButtonTimers.set(copyMsgBtn,setTimeout(()=>{
+        if(!copyMsgBtn.isConnected)return;
+        delete copyMsgBtn.dataset.copied;
+        copyMsgBtn.textContent=t('Copy');
+      },1600));
+    });
+    return;
+  }
+  const reuseBtn=target?.closest('[data-reuse-prompt]');
+  if(reuseBtn){
+    const text=reuseBtn.closest('.user-turn')?.querySelector('.user-message')?.textContent||'';
+    const input=$('#prompt');
+    if(input&&text){
+      input.value=text;
+      resizePrompt();
+      scheduleDraftSave();
+      input.focus({preventScroll:true});
+      input.setSelectionRange(text.length,text.length);
+    }
     return;
   }
   const image=target?.closest('[data-image-src]');
@@ -3106,6 +3290,7 @@ document.addEventListener('click',e=>{
   if(!path.includes($('#accountMenu'))&&!path.includes($('#accountButton')))toggleAccountMenu(false);
   if(!path.includes($('#sidebarSearchPanel'))&&!path.includes($('#sidebarSearchButton')))setSidebarSearchOpen(false);
   if(!path.includes($('#sidebarHelpMenu'))&&!path.includes($('#sidebarHelpButton')))setSidebarHelpOpen(false);
+  if(!path.includes($('#composerAutocomplete'))&&!path.includes($('#composer')))closeComposerAutocomplete();
   for(const menu of document.querySelectorAll('.approval-menu:not([hidden])')){
     if(!path.includes(menu.closest('.approval-split'))){
       menu.hidden=true;
@@ -3113,7 +3298,15 @@ document.addEventListener('click',e=>{
     }
   }
 });
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState!=='visible')return;scheduleThreadListRefresh(0);scheduleActiveThreadSync(0)});
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible')return;
+  probeAndRecoverConnection();
+  scheduleAccountUsageRefresh();
+  scheduleThreadListRefresh(0);
+  scheduleActiveThreadSync(0);
+});
+addEventListener('offline',()=>{state.connected=false;setStatus('error','You are offline');syncTurnWorkingIndicator();toast(t('You are offline'))});
+addEventListener('online',()=>{toast(t('Back online'));probeAndRecoverConnection();scheduleThreadListRefresh(0);scheduleActiveThreadSync(0)});
 addEventListener('keydown',e=>{
   if($('#filePreview').open||e.target instanceof Element&&e.target.closest('.terminal-host'))return;
   const anyModal=$('#settingsDialog').open||$('#folderDialog').open||$('#fullAccessDialog').open||$('#imageViewer').open;
@@ -3156,6 +3349,7 @@ function boot(){
   state.config=config;
   if(config.projectless||savedProject==='~')setProjectless({persist:false});
   else setWorkspace(savedProject||config.defaultCwd||'.',{persist:false});
+  restoreComposerDraft(lsGet(ACTIVE_THREAD_STORAGE_KEY)||null);
   refreshComposerPlaceholder();
   const initialSettingsPage=settingsRoutePage();
   if(initialSettingsPage)showSettings(initialSettingsPage,{updateRoute:false});

@@ -8,8 +8,19 @@ describe("assistant Markdown and LaTeX rendering", () => {
     expect(html).toContain("<li>one</li>");
     expect(html).toContain('class="language-ts"');
     expect(html).toContain('data-lang="ts"');
-    expect(html).toContain("const x = 1 &lt; 2;");
+    expect(html).toContain('class="code-block-head"');
+    expect(html).toContain('class="tok-kw"');
+    expect(html).toContain("&lt;");
     expect(html).not.toContain("<p><pre");
+  });
+
+  test("highlights comments and prevents XSS in fenced code blocks", () => {
+    const html = renderAssistantMarkdown("```powershell\nscrcpy --max-fps 30 # fast\n<script>alert(1)</script>\n```");
+    expect(html).toContain('class="tok-cmt"');
+    expect(html).toContain('class="tok-num"');
+    expect(html).toContain('class="tok-type"');
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
   });
 
   test("renders inline and display LaTeX with KaTeX markup", () => {

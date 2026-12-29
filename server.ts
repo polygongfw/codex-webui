@@ -746,7 +746,8 @@ const clientConfig = { home: homeDir, defaultCwd, reviewRoot: reviewRoots[0], pr
 const currentClientConfig = () => ({ ...clientConfig, ...defaultModelConfig });
 const versionedAssets = new Set([
   "/style.css", "/head-init.js", "/app.bundle.js", "/terminal.bundle.js",
-  "/lottie.bundle.js", "/katex.bundle.js", "/auth-bootstrap.js", "/favicon.svg",
+  "/lottie.bundle.js", "/katex.bundle.js", "/auth-bootstrap.js", "/i18n.js",
+  "/codex-brand.js", "/favicon.svg", "/manifest.webmanifest",
 ]);
 const assetVersions = new Map<string, { stamp: string; version: string }>();
 
@@ -827,7 +828,7 @@ const server = createServer(async (req, res) => {
     sendShell(req, res, authenticated, requestBasePath(req), disableTerminal || isProxiedRequest(req));
     return;
   }
-  const loginAssets = new Set(["/style.css", "/favicon.svg", "/head-init.js", "/auth-bootstrap.js", "/i18n.js", "/codex-brand.js"]);
+  const loginAssets = new Set(["/style.css", "/favicon.svg", "/manifest.webmanifest", "/assets/codex-app-icon-128.png", "/head-init.js", "/auth-bootstrap.js", "/i18n.js", "/codex-brand.js"]);
   const isReadMethod = req.method === "GET" || req.method === "HEAD";
   if (url.pathname === "/api/auth/status") {
     if (!isReadMethod) { sendAuthError(res, 405, "Method not allowed", { allow: "GET, HEAD" }); return; }
@@ -1085,6 +1086,11 @@ const server = createServer(async (req, res) => {
       await new Promise<void>((resEnd, rejEnd) => {
         writeStream!.end((err?: Error | null) => err ? rejEnd(err) : resEnd());
       });
+      if (!req.complete || req.destroyed) {
+        await rm(directory, { recursive: true, force: true }).catch(() => {});
+        reply(400, { error: "Upload aborted before completion" });
+        return;
+      }
       reply(201, { path: filePath });
     } catch {
       writeStream?.destroy();

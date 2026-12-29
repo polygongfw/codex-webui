@@ -281,12 +281,101 @@ const renderFormula = (formula, displayMode, nonce, protectedBlocks) => {
   );
 };
 
+const HIGHLIGHT_KEYWORDS = new Set([
+  "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "def", "default", "delete", "do", "elif", "else", "enum", "export", "extends",
+  "false", "finally", "fn", "for", "foreach", "from", "func", "function", "global",
+  "if", "impl", "import", "in", "instanceof", "interface", "is", "lambda", "let",
+  "local", "loop", "match", "mod", "mut", "namespace", "new", "nil", "none", "not",
+  "null", "or", "package", "pass", "private", "protected", "pub", "public", "raise",
+  "readonly", "return", "self", "static", "struct", "super", "switch", "then",
+  "this", "throw", "throws", "trait", "true", "try", "type", "typeof", "undefined",
+  "use", "using", "var", "void", "while", "with", "yield", "and", "fi", "done",
+  "esac", "select", "where", "from", "join", "insert", "update", "into", "values",
+  "create", "table", "drop", "alter", "order", "group", "by", "limit", "begin",
+  "end", "param", "process", "filter", "True", "False", "None",
+]);
+
+function highlightCode(source, rawLang) {
+  const lang = (rawLang || "").trim().toLowerCase();
+  const clean = source.replace(/\n$/, "");
+  if (!lang || lang === "text" || lang === "plain" || lang === "txt" || clean.length > 64000) {
+    return escapeHtml(clean);
+  }
+  if (lang === "diff" || lang === "patch") {
+    return clean.split("\n").map(line => {
+      const esc = escapeHtml(line);
+      if (/^\+(?!\+\+)/.test(line)) return `<span class="tok-add">${esc}</span>`;
+      if (/^-(?!--)/.test(line)) return `<span class="tok-del">${esc}</span>`;
+      if (/^@@/.test(line)) return `<span class="tok-type">${esc}</span>`;
+      return esc;
+    }).join("\n");
+  }
+  const hashComment = /^(?:py|python|sh|bash|zsh|shell|ps1|powershell|pwsh|yaml|yml|toml|ini|r|ruby|rb|perl|pl|dockerfile|makefile|make|cmake)$/.test(lang);
+  const slashComment = /^(?:js|javascript|jsx|ts|typescript|tsx|mjs|cjs|java|c|cpp|cc|cxx|h|hpp|cs|csharp|go|golang|rs|rust|kt|kotlin|swift|php|css|scss|less|jsonc)$/.test(lang);
+  const sqlComment = lang === "sql";
+  const markup = /^(?:html|htm|xml|svg|vue)$/.test(lang);
+  if (markup) {
+    return clean.replace(/(<!--[\s\S]*?-->)|(<\/?[A-Za-z][A-Za-z0-9:_-]*)|(\s+[A-Za-z_:][A-Za-z0-9:._-]*)(?==)|("[^"]*"|'[^']*')/g, (m, cmt, tag, attr, str) => {
+      if (cmt) return `<span class="tok-cmt">${escapeHtml(cmt)}</span>`;
+      if (tag) return `<span class="tok-kw">${escapeHtml(tag)}</span>`;
+      if (attr) return `<span class="tok-type">${escapeHtml(attr)}</span>`;
+      if (str) return `<span class="tok-str">${escapeHtml(str)}</span>`;
+      return escapeHtml(m);
+    });
+  }
+  const parts = [];
+  if (slashComment) parts.push("(\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/)");
+  if (hashComment) parts.push("(#[^\\n]*)");
+  if (sqlComment) parts.push("(--[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/)");
+  if (!parts.length && lang !== "json") {
+    return escapeHtml(clean);
+  }
+  const commentGroup = parts.length ? parts.join("|") : "(?!)";
+  const tokenRe = new RegExp(
+    `${commentGroup}|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)|(\\b0x[0-9a-fA-F_]+\\b|\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b)|(\\$[A-Za-z_][A-Za-z0-9_]*|--[A-Za-z0-9][A-Za-z0-9-]*)|(\\b[A-Za-z_][A-Za-z0-9_]*\\b)`,
+    "g",
+  );
+  let out = "";
+  let last = 0;
+  let match;
+  let commentCapCount = (slashComment ? 1 : 0) + (hashComment ? 1 : 0) + (sqlComment ? 1 : 0);
+  while ((match = tokenRe.exec(clean)) !== null) {
+    if (match.index > last) out += escapeHtml(clean.slice(last, match.index));
+    const tok = match[0];
+    let cmtHit = false;
+    for (let i = 1; i <= commentCapCount; i++) {
+      if (match[i] !== undefined) { cmtHit = true; break; }
+    }
+    const strTok = match[commentCapCount + 1];
+    const numTok = match[commentCapCount + 2];
+    const varFlagTok = match[commentCapCount + 3];
+    const wordTok = match[commentCapCount + 4];
+    if (cmtHit) out += `<span class="tok-cmt">${escapeHtml(tok)}</span>`;
+    else if (strTok !== undefined) out += `<span class="tok-str">${escapeHtml(tok)}</span>`;
+    else if (numTok !== undefined) out += `<span class="tok-num">${escapeHtml(tok)}</span>`;
+    else if (varFlagTok !== undefined) out += `<span class="tok-type">${escapeHtml(tok)}</span>`;
+    else if (wordTok !== undefined) {
+      if (HIGHLIGHT_KEYWORDS.has(wordTok)) out += `<span class="tok-kw">${escapeHtml(tok)}</span>`;
+      else if (clean[tokenRe.lastIndex] === "(") out += `<span class="tok-fn">${escapeHtml(tok)}</span>`;
+      else if (/^[A-Z][A-Za-z0-9_]*$/.test(wordTok) && wordTok.length > 1) out += `<span class="tok-type">${escapeHtml(tok)}</span>`;
+      else out += escapeHtml(tok);
+    } else {
+      out += escapeHtml(tok);
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < clean.length) out += escapeHtml(clean.slice(last));
+  return out;
+}
+
 function renderCodeBlock(lang, code) {
   const rawLang = (lang || "").trim().split(/\s+/)[0] || "";
   const safeLang = escapeHtml(rawLang || "text");
-  const langAttr = rawLang && rawLang.toLowerCase() !== "text" ? ` data-lang="${safeLang}"` : "";
-  const cleanCode = escapeHtml(code.replace(/\n$/, ""));
-  return `<pre class="code-block"${langAttr}><button type="button" class="code-copy-button" data-copy-code data-i18n-ui aria-label="Copy">Copy</button><code class="language-${safeLang}">${cleanCode}</code></pre>`;
+  const showLang = rawLang && rawLang.toLowerCase() !== "text";
+  const langAttr = showLang ? ` data-lang="${safeLang}"` : "";
+  const highlighted = highlightCode(code, rawLang);
+  return `<pre class="code-block"${langAttr}><span class="code-block-head" data-i18n-ignore><span class="code-block-lang">${showLang ? safeLang : ""}</span><button type="button" class="code-copy-button" data-copy-code data-i18n-ui aria-label="Copy">Copy</button></span><code class="language-${safeLang}">${highlighted}</code></pre>`;
 }
 
 // Protect fenced (```/~~~, including info strings and unclosed trailing fences),
