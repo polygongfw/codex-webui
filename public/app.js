@@ -609,7 +609,94 @@ function updateEfforts(preferred){
   $('#effortLabel').textContent=hasOptions&&selected?reasoningLabel(selected):'';
 }
 function contextUsageValue(tokenUsage){const contextWindow=Number(tokenUsage?.modelContextWindow),totalTokens=Number(tokenUsage?.last?.totalTokens);if(!Number.isFinite(contextWindow)||contextWindow<=0||!Number.isFinite(totalTokens)||totalTokens<0)return null;const usedTokens=Math.min(totalTokens,contextWindow),percent=usedTokens/contextWindow*100;return Number.isFinite(percent)?{percent,usedTokens,contextWindow,remainingTokens:Math.max(contextWindow-usedTokens,0)}:null}
-function renderContextUsage(){const indicator=$('#contextUsage'),usage=state.active?.id?contextUsageValue(state.tokenUsage.get(state.active.id)):null;if(!indicator)return;if(!usage){indicator.hidden=true;indicator.removeAttribute('data-tooltip');return}const percent=Math.max(0,Math.min(usage.percent,100)),rounded=Math.round(percent),remaining=Math.max(0,100-rounded),usedThousands=Math.round(usage.usedTokens/1000),windowThousands=Math.round(usage.contextWindow/1000),status=rounded>=50?`${rounded}% full`:`${rounded}% used (${remaining}% left)`;indicator.hidden=false;indicator.style.setProperty('--context-percent',String(percent));indicator.setAttribute('aria-label',`Context usage: ${rounded}%`);indicator.dataset.tooltip=`Context window:\n${status}\n${usedThousands}k / ${windowThousands}k tokens used`}
+const CODE_WRAP_STORAGE_KEY='codex-webui-code-wrap';
+function isCodeWrapEnabled(){return lsGet(CODE_WRAP_STORAGE_KEY)==='true'}
+function applyCodeWrapPreference(enabled,{persist=false}={}){
+  const on=Boolean(enabled);
+  if(persist)lsSet(CODE_WRAP_STORAGE_KEY,String(on));
+  if(on)document.documentElement.dataset.codeWrap='true';
+  else delete document.documentElement.dataset.codeWrap;
+  for(const btn of document.querySelectorAll('[data-wrap-code]'))btn.setAttribute('aria-pressed',String(on));
+}
+function formatCompactTokens(n){
+  const v=Number(n);
+  if(!Number.isFinite(v)||v<=0)return'';
+  if(v>=1e6)return `${(v/1e6).toFixed(v>=1e7?0:1)}M`;
+  if(v>=1e3)return `${(v/1e3).toFixed(v>=1e5?0:1)}K`;
+  return String(Math.round(v));
+}
+function renderComposerTelemetry(){
+  const bar=$('#composerTelemetry');
+  if(!bar)return;
+  const userTurns=[...document.querySelectorAll('#conversation > .user-turn')];
+  const usage=state.active?.id?contextUsageValue(state.tokenUsage.get(state.active.id)):null;
+  if(!userTurns.length&&!usage){bar.hidden=true;bar.replaceChildren();return}
+  const parts=[];
+  if(userTurns.length)parts.push(i18n.locale==='zh-CN'?`${userTurns.length} 轮`:`${userTurns.length} turn${userTurns.length===1?'':'s'}`);
+  if(usage?.usedTokens>0)parts.push(`${formatCompactTokens(usage.usedTokens)} tok`);
+  if(usage){
+    const pct=Math.max(0,Math.min(100,Math.round(usage.percent)));
+    parts.push(`${pct}%`);
+  }
+  bar.textContent=parts.join(' · ');
+  bar.hidden=!parts.length;
+}
+function renderTurnMinimap(){
+  const rail=$('#turnMinimap'),conv=$('#conversation');
+  if(!rail||!conv)return;
+  const turns=[...conv.querySelectorAll(':scope > .user-turn')];
+  if(turns.length<2){rail.hidden=true;rail.replaceChildren();return}
+  const frag=document.createDocumentFragment();
+  turns.forEach((turn,idx)=>{
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='turn-minimap-tick';
+    const preview=(turn.querySelector('.user-message')?.textContent||'').replace(/\s+/g,' ').trim().slice(0,80);
+    btn.title=preview?`${idx+1}. ${preview}`:`${idx+1}`;
+    btn.setAttribute('aria-label',btn.title);
+    btn.onclick=()=>{
+      readingHistory=true;
+      turn.scrollIntoView({behavior:reducedMotion.matches?'auto':'smooth',block:'start'});
+    };
+    frag.append(btn);
+  });
+  rail.replaceChildren(frag);
+  rail.hidden=false;
+  syncActiveMinimapTick();
+}
+function syncActiveMinimapTick(){
+  const rail=$('#turnMinimap'),conv=$('#conversation');
+  if(!rail||rail.hidden||!conv)return;
+  const ticks=[...rail.querySelectorAll('.turn-minimap-tick')];
+  const turns=[...conv.querySelectorAll(':scope > .user-turn')];
+  if(!ticks.length||ticks.length!==turns.length)return;
+  const convTop=conv.getBoundingClientRect().top+60;
+  let activeIdx=0;
+  for(let i=0;i<turns.length;i++){
+    if(turns[i].getBoundingClientRect().top<=convTop)activeIdx=i;
+    else break;
+  }
+  ticks.forEach((tick,i)=>tick.classList.toggle('active',i===activeIdx));
+}
+function copyConversationAsMarkdown(){
+  const blocks=[];
+  const nodes=[...document.querySelectorAll('#conversation > .user-turn, #conversation [data-local-conversation-final-assistant]')];
+  for(const node of nodes){
+    if(node.classList.contains('user-turn')){
+      const text=(node.querySelector('.user-message')?.textContent||'').trim();
+      if(text)blocks.push(`## ${i18n.locale==='zh-CN'?'用户':'User'}\n\n${text}`);
+    }else{
+      const body=node.querySelector('.message-text');
+      const raw=(body?.dataset.raw||body?.textContent||'').trim();
+      if(raw)blocks.push(`## Codex\n\n${raw}`);
+    }
+  }
+  if(!blocks.length){toast(t('No messages to copy'));return}
+  const title=$('#threadTitle')?.textContent?.trim();
+  const doc=(title?`# ${title}\n\n`:'')+blocks.join('\n\n---\n\n');
+  copyTextWithFallback(doc).then(ok=>toast(t(ok?'Copied chat as Markdown':'Copy failed')));
+}
+function renderContextUsage(){const indicator=$('#contextUsage'),usage=state.active?.id?contextUsageValue(state.tokenUsage.get(state.active.id)):null;renderComposerTelemetry();if(!indicator)return;if(!usage){indicator.hidden=true;indicator.removeAttribute('data-tooltip');return}const percent=Math.max(0,Math.min(usage.percent,100)),rounded=Math.round(percent),remaining=Math.max(0,100-rounded),usedThousands=Math.round(usage.usedTokens/1000),windowThousands=Math.round(usage.contextWindow/1000),status=rounded>=50?`${rounded}% full`:`${rounded}% used (${remaining}% left)`;indicator.hidden=false;indicator.style.setProperty('--context-percent',String(percent));indicator.setAttribute('aria-label',`Context usage: ${rounded}%`);indicator.dataset.tooltip=`Context window:\n${status}\n${usedThousands}k / ${windowThousands}k tokens used`}
 function menuTitle(text,back=false,extra=''){return `<div class="model-menu-title-row">${back?`<button type="button" class="model-menu-back" id="modelMenuBack" aria-label="Back">${codexIcon('chevronLeft')}</button>`:''}<div class="model-menu-title">${escapeHtml(text)}</div>${extra}</div>`}
 function renderModelMenuMain(){
   modelMenuView='main';
@@ -811,6 +898,8 @@ function clearConversationRuntime(){
   readingHistory=false;
   conversationHasUnread=false;
   syncScrollBottomButton(false);
+  renderComposerTelemetry();
+  renderTurnMinimap();
   for(const animation of state.motion.values())animation?.destroy?.();state.items.clear();state.turns.clear();state.activities.clear();state.activityItems.clear();state.sideTasks.clear();state.dividers.clear();state.motion.clear();state.requestCards.clear();renderSideTasks()}
 function rememberActiveThread(id){if(id)lsSet(ACTIVE_THREAD_STORAGE_KEY,String(id));else lsRemove(ACTIVE_THREAD_STORAGE_KEY)}
 function startNewTask(){
@@ -1325,6 +1414,7 @@ conversationEl.addEventListener('scroll', event => {
   if (nearConversationBottom(root)) { readingHistory = false; userScrollIntent = false; }
   else if (top < historyScrollTop) { readingHistory = true; if (userScrollIntent) userScrolledUpOnOpen = true; }
   syncScrollBottomButton(false);
+  syncActiveMinimapTick();
   const history = state.turnWindow;
   if (top < historyScrollTop && top < 240 && history && !history.retryRequired) void loadOlderTurns(history);
   historyScrollTop = top;
@@ -1493,9 +1583,9 @@ function ensureMessageActions(el,kind){
   bar.className=`msg-actions msg-actions-${kind}`;
   bar.setAttribute('data-i18n-ui','');
   if(kind==='user'){
-    bar.innerHTML='<button type="button" class="msg-action-btn" data-copy-message data-i18n-ui aria-label="Copy">Copy</button><button type="button" class="msg-action-btn" data-reuse-prompt data-i18n-ui aria-label="Reuse prompt">Reuse prompt</button>';
+    bar.innerHTML=`<button type="button" class="msg-action-btn" data-copy-message data-i18n-ui aria-label="Copy">${fastIcon('copy','msg-action-icon')}<span>Copy</span></button><button type="button" class="msg-action-btn" data-reuse-prompt data-i18n-ui aria-label="Reuse prompt">${fastIcon('rotateCcw','msg-action-icon')}<span>Reuse prompt</span></button>`;
   }else{
-    bar.innerHTML='<button type="button" class="msg-action-btn" data-copy-message data-i18n-ui aria-label="Copy">Copy</button>';
+    bar.innerHTML=`<button type="button" class="msg-action-btn" data-copy-message data-i18n-ui aria-label="Copy">${fastIcon('copy','msg-action-icon')}<span>Copy</span></button>`;
   }
   el.append(bar);
 }
@@ -1543,6 +1633,8 @@ function upsertItem(item,turnId,root=$('#conversation'),live=true,steering){
     if(steering!==undefined&&steering!==(el.parentElement!==root))placeUserMessage(el,turnId,root,steering);
     el.querySelector('.user-message').textContent=textFromInput(item.content);
     ensureMessageActions(el,'user');
+    renderComposerTelemetry();
+    renderTurnMinimap();
   }
   if(item.type==='agentMessage'){const timeline=ensureTurnTimeline(turnId,root),body=el.querySelector('.message-text'),text=agentMessageText(item,body.dataset.raw??''),cwd=imageCwd(item);placeAgentMessage(el,item,timeline);body.dataset.raw=text;maybeLoadKatex(text);body.innerHTML=renderAssistantMarkdown(text,{cwd})+renderItemImages(item,{cwd,className:'message-image-grid structured-message-images',excludeText:text});ensureMessageActions(el,item.phase==='commentary'?'commentary':'assistant');syncWorkedForDivider(turnId)}
   if(item.type==='imageGeneration'){const html=renderItemImages(item,{cwd:imageCwd(item),className:'generated-image-grid'});el.innerHTML=html||`<div class="generated-image-pending ${item.status==='inProgress'?'loading-shimmer':''}">${item.status==='failed'?'Image generation failed':'Generating image'}</div>`}
@@ -3176,11 +3268,22 @@ function refreshLocalizedRuntime(){
   if($('#themeSelect'))$('#themeSelect').value=getThemePreference();
   if($('#browserUrl'))$('#browserUrl').placeholder=t('Enter URL');
   for(const btn of document.querySelectorAll('[data-copy-code],[data-copy-message]')){
-    if(!btn.dataset.copied){btn.textContent=t('Copy');btn.setAttribute('aria-label',t('Copy'))}
+    if(!btn.dataset.copied){
+      const label=btn.querySelector('span:not(.icon-slot)');
+      if(label)label.textContent=t('Copy');else btn.textContent=t('Copy');
+      btn.setAttribute('aria-label',t('Copy'));
+    }
   }
   for(const btn of document.querySelectorAll('[data-reuse-prompt]')){
-    btn.textContent=t('Reuse prompt');btn.setAttribute('aria-label',t('Reuse prompt'));
+    const label=btn.querySelector('span:not(.icon-slot)');
+    if(label)label.textContent=t('Reuse prompt');else btn.textContent=t('Reuse prompt');
+    btn.setAttribute('aria-label',t('Reuse prompt'));
   }
+  for(const btn of document.querySelectorAll('[data-wrap-code]')){
+    btn.setAttribute('aria-pressed',String(isCodeWrapEnabled()));
+    btn.title=t('Wrap lines');btn.setAttribute('aria-label',t('Wrap lines'));
+  }
+  renderComposerTelemetry();
   if(!state.active)$('#threadTitle').textContent=t('New task');
   if(!folderBrowse.selected)$('#folderSelection').textContent=t('No folder selected');
   if(state.account)renderAccount(state.account);else for(const id of ['accountName','accountMenuName','settingsAccountName'])$(`#${id}`).textContent=t('Settings');
@@ -3214,8 +3317,13 @@ async function copyTextWithFallback(text){
   }
   return legacyCopyText(text);
 }
-$('#toggleSidePanel').onclick=()=>setSidePanelOpen($('#sidePanel').hidden);$('#toggleBottomPanel').onclick=()=>setBottomPanelOpen($('#bottomPanel').hidden);$('#closeBottomPanel').onclick=()=>setBottomPanelOpen(false);$('#closeSidePanel').onclick=()=>setSidePanelOpen(false);$('#closeSummaryPanel').onclick=()=>setSummaryPanelOpen(false);document.addEventListener('click',event=>{
+$('#toggleSidePanel').onclick=()=>setSidePanelOpen($('#sidePanel').hidden);$('#toggleBottomPanel').onclick=()=>setBottomPanelOpen($('#bottomPanel').hidden);$('#closeBottomPanel').onclick=()=>setBottomPanelOpen(false);$('#closeSidePanel').onclick=()=>setSidePanelOpen(false);$('#closeSummaryPanel').onclick=()=>setSummaryPanelOpen(false);$('#copyConversationMd')?.addEventListener('click',copyConversationAsMarkdown);document.addEventListener('click',event=>{
   const target=event.target instanceof Element?event.target:null;
+  const wrapBtn=target?.closest('[data-wrap-code]');
+  if(wrapBtn){
+    applyCodeWrapPreference(!isCodeWrapEnabled(),{persist:true});
+    return;
+  }
   const copyBtn=target?.closest('[data-copy-code]');
   if(copyBtn){
     const code=copyBtn.closest('pre')?.querySelector('code')?.textContent||'';
@@ -3237,14 +3345,15 @@ $('#toggleSidePanel').onclick=()=>setSidePanelOpen($('#sidePanel').hidden);$('#t
     const raw=msgWrap?.classList.contains('user-turn')
       ? (msgWrap.querySelector('.user-message')?.textContent||'')
       : (msgWrap?.querySelector('.message-text')?.dataset.raw||msgWrap?.querySelector('.message-text')?.textContent||'');
+    const setLabel=text=>{const lbl=copyMsgBtn.querySelector('span:not(.icon-slot)');if(lbl)lbl.textContent=text;else copyMsgBtn.textContent=text};
     copyTextWithFallback(raw).then(ok=>{
       clearTimeout(copyButtonTimers.get(copyMsgBtn));
       copyMsgBtn.dataset.copied=ok?'true':'false';
-      copyMsgBtn.textContent=t(ok?'Copied':'Copy failed');
+      setLabel(t(ok?'Copied':'Copy failed'));
       copyButtonTimers.set(copyMsgBtn,setTimeout(()=>{
         if(!copyMsgBtn.isConnected)return;
         delete copyMsgBtn.dataset.copied;
-        copyMsgBtn.textContent=t('Copy');
+        setLabel(t('Copy'));
       },1600));
     });
     return;
@@ -3338,6 +3447,7 @@ window.visualViewport?.addEventListener('scroll',syncMobileViewport);
 globalThis.__codexWebuiDebug={notify:onNotification,request:onServerRequest,state,threadListState,loadAllThreads,loadMoreThreads,reloadModels,browserState,navigateBrowser,renderChanges,renderAccount,renderHeader,refreshComposerPlaceholder,setProjectless,openImageViewer,openThread,loadInitial,startNewTask,openSettings,closeSettings,settingsRoutePage,selectedPermission,permissionThreadPolicy,permissionTurnPolicy,setPermissionMode,setPermissionProfiles,setPermissionVisibility,renderPermissionMenu,filterAppModels,renderModels,syncSelectedModelFromContext,syncTurnSnapshot,recordTurnReview,scrollOpenedThreadToBottom};
 function boot(){
   applyThemePreference(getThemePreference());
+  applyCodeWrapPreference(isCodeWrapEnabled());
   syncOverlayPanelMode();
   syncMobileViewport();
   setStatus('connecting','Connecting to Codex');

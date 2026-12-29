@@ -375,7 +375,8 @@ function renderCodeBlock(lang, code) {
   const showLang = rawLang && rawLang.toLowerCase() !== "text";
   const langAttr = showLang ? ` data-lang="${safeLang}"` : "";
   const highlighted = highlightCode(code, rawLang);
-  return `<pre class="code-block"${langAttr}><span class="code-block-head" data-i18n-ignore><span class="code-block-lang">${showLang ? safeLang : ""}</span><button type="button" class="code-copy-button" data-copy-code data-i18n-ui aria-label="Copy">Copy</button></span><code class="language-${safeLang}">${highlighted}</code></pre>`;
+  const wrapIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M3 12h15a3 3 0 1 1 0 6h-4"/><path d="m16 16-2 2 2 2"/><path d="M3 18h7"/></svg>';
+  return `<pre class="code-block"${langAttr}><span class="code-block-head" data-i18n-ignore><span class="code-block-lang">${showLang ? safeLang : ""}</span><span class="code-block-actions"><button type="button" class="code-wrap-button" data-wrap-code data-i18n-ui aria-label="Wrap lines" title="Wrap lines" aria-pressed="false">${wrapIcon}</button><button type="button" class="code-copy-button" data-copy-code data-i18n-ui aria-label="Copy">Copy</button></span></span><code class="language-${safeLang}">${highlighted}</code></pre>`;
 }
 
 // Protect fenced (```/~~~, including info strings and unclosed trailing fences),

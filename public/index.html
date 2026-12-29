@@ -102,6 +102,7 @@ __STYLES__
         <h1>What can I help?</h1>
       </div>
     </section>
+    <nav class="turn-minimap" id="turnMinimap" aria-label="Turn navigation" hidden></nav>
     <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" title="Scroll to bottom" aria-label="Scroll to bottom" hidden><span class="icon-slot" data-icon="chevronDown"></span></button>
     <div class="composer-dock" id="composerDock">
       <div class="thread-lock-banner" id="threadLockBanner" role="region" aria-label="Task locked in another app" hidden>
@@ -148,6 +149,7 @@ __STYLES__
           </div>
         </div>
       </form>
+      <div class="composer-telemetry" id="composerTelemetry" hidden></div>
     </div>
   </main>
 
@@ -220,7 +222,7 @@ __STYLES__
     </section>
   </aside>
   <aside class="summary-panel" id="summaryPanel" hidden>
-    <div class="summary-panel-toolbar"><strong>Summary</strong><button class="icon-button small" title="Close summary" aria-label="Close summary" id="closeSummaryPanel" type="button"><span class="icon-slot" data-icon="x"></span></button></div>
+    <div class="summary-panel-toolbar"><strong>Summary</strong><button class="icon-button small summary-copy-md" id="copyConversationMd" type="button" title="Copy chat as Markdown" aria-label="Copy chat as Markdown"><span class="icon-slot" data-icon="copy"></span></button><button class="icon-button small" title="Close summary" aria-label="Close summary" id="closeSummaryPanel" type="button"><span class="icon-slot" data-icon="x"></span></button></div>
     <div class="summary-panel-scroll">
       <section class="summary-section">
         <h2 class="summary-section-title">Environment</h2>
