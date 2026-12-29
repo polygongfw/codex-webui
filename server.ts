@@ -398,7 +398,7 @@ function recordThreadPathsFromRpc(result: any) {
   }
 }
 
-async function readLiveThread(threadId: unknown) {
+async function resolveThreadRolloutPath(threadId: unknown) {
   if (typeof threadId !== "string" || !threadId) throw new Error("Invalid thread id");
   let path = threadPaths.get(threadId);
   if (!path) {
@@ -406,14 +406,26 @@ async function readLiveThread(threadId: unknown) {
     recordThreadPathsFromRpc(result);
     path = threadPaths.get(threadId);
   }
-  if (!path) return { active: false, turn: null, lastEventAt: null };
+  if (!path) return null;
   let canonRoot = resolve(codexSessionsRoot);
   let canonPath = resolve(path);
   try { canonRoot = realPath(canonRoot); canonPath = realPath(canonPath); } catch {}
   const child = relative(canonRoot, canonPath);
   const safePath = child && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child) ? resolveSafeRegularFile(canonRoot, child) : null;
   if (!safePath) throw new Error("Thread rollout is outside the Codex sessions directory");
+  return safePath;
+}
+
+async function readLiveThread(threadId: unknown) {
+  const safePath = await resolveThreadRolloutPath(threadId);
+  if (!safePath) return { active: false, turn: null, lastEventAt: null };
   return liveSessions.read(safePath);
+}
+
+async function readThreadUsage(threadId: unknown) {
+  const safePath = await resolveThreadRolloutPath(threadId);
+  if (!safePath) return { tokenUsage: null, turnUsage: {} };
+  return liveSessions.readUsage(safePath);
 }
 
 const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -448,7 +460,9 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
       if (isProxied) validateProxiedRpcParams(message.method, params);
       const result = message.method === "host/thread/live"
         ? await readLiveThread(params.threadId)
-        : await request(message.method, params);
+        : message.method === "host/thread/usage"
+          ? await readThreadUsage(params.threadId)
+          : await request(message.method, params);
       if (result && typeof result === "object") {
         if (message.method === "thread/list" && Array.isArray(result.data)) {
           result.data = await sidebarProjects.group(result.data, resolve(codexSessionsRoot, ".."));

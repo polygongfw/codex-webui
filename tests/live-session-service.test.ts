@@ -170,4 +170,32 @@ describe("Desktop-style live session reader", () => {
     expect(state.active).toBe(true);
     expect(state.turn).toMatchObject({ id: "turn-current", status: "inProgress" });
   });
+
+  test("aggregates cumulative and per-turn token usage with cache hits", () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-usage-test-"));
+    const path = join(dir, "rollout.jsonl");
+    try {
+      const input = [
+        line("event_msg", { type: "task_started", turn_id: "t1", started_at: 100 }),
+        line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 200, total_tokens: 1200 }, last_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 200, total_tokens: 1200 }, model_context_window: 10000 } }),
+        line("event_msg", { type: "task_complete", turn_id: "t1", completed_at: 105 }),
+        line("event_msg", { type: "task_started", turn_id: "t2", started_at: 200 }),
+        line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 3000, cached_input_tokens: 2600, output_tokens: 500, total_tokens: 3500 }, last_token_usage: { input_tokens: 2000, cached_input_tokens: 1800, output_tokens: 300, total_tokens: 2300 }, model_context_window: 10000 } }),
+        line("event_msg", { type: "task_complete", turn_id: "t2", completed_at: 210 }),
+      ].join("");
+      writeFileSync(path, input);
+      const store = new LiveSessionStore();
+      const usage = store.readUsage(path);
+      expect(usage.tokenUsage).toEqual({
+        total: { inputTokens: 3000, cachedInputTokens: 2600, outputTokens: 500, reasoningOutputTokens: 0, totalTokens: 3500 },
+        last: { inputTokens: 2000, cachedInputTokens: 1800, outputTokens: 300, reasoningOutputTokens: 0, totalTokens: 2300 },
+        modelContextWindow: 10000,
+      });
+      expect(usage.turnUsage.t1.totalTokens).toBe(1200);
+      expect(usage.turnUsage.t2.totalTokens).toBe(2300);
+      expect(usage.turnUsage.t2.cachedInputTokens).toBe(1800);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

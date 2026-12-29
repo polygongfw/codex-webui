@@ -56,11 +56,17 @@ function outputDetails(raw) {
   return { output, exitCode, running, failed };
 }
 
-function messageItem(payload) {
+function messageItem(payload, eventMs = 0) {
   if (payload?.type !== "message" || payload.role !== "assistant") return null;
   const text = contentText(payload.content);
   if (!text) return null;
-  return { id: payload.id || `host-message-${Date.now()}-${++fallbackItemSeq}`, type: "agentMessage", text, phase: payload.phase || "final_answer" };
+  return {
+    id: payload.id || `host-message-${Date.now()}-${++fallbackItemSeq}`,
+    type: "agentMessage",
+    text,
+    phase: payload.phase || "final_answer",
+    ...(eventMs > 0 ? { startedAtMs: eventMs, completedAtMs: eventMs } : {}),
+  };
 }
 
 function reasoningItem(payload) {
@@ -68,6 +74,40 @@ function reasoningItem(payload) {
   const summary = contentText(payload.summary);
   if (!summary) return null;
   return { id: payload.id || `host-reasoning-${Date.now()}-${++fallbackItemSeq}`, type: "reasoning", summary: [summary], status: "completed" };
+}
+
+function emptyUsage() {
+  return { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };
+}
+
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const inputTokens = Number(raw.input_tokens ?? raw.inputTokens) || 0;
+  const cachedInputTokens = Number(raw.cached_input_tokens ?? raw.cachedInputTokens) || 0;
+  const outputTokens = Number(raw.output_tokens ?? raw.outputTokens) || 0;
+  const reasoningOutputTokens = Number(raw.reasoning_output_tokens ?? raw.reasoningOutputTokens) || 0;
+  const totalTokens = Number(raw.total_tokens ?? raw.totalTokens) || (inputTokens + outputTokens);
+  return { inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens };
+}
+
+function addUsage(target, delta) {
+  if (!target || !delta) return;
+  target.inputTokens += delta.inputTokens;
+  target.cachedInputTokens += delta.cachedInputTokens;
+  target.outputTokens += delta.outputTokens;
+  target.reasoningOutputTokens += delta.reasoningOutputTokens;
+  target.totalTokens += delta.totalTokens;
+}
+
+function subtractUsage(next, prev) {
+  if (!next || !prev) return next ? { ...next } : emptyUsage();
+  return {
+    inputTokens: Math.max(0, next.inputTokens - prev.inputTokens),
+    cachedInputTokens: Math.max(0, next.cachedInputTokens - prev.cachedInputTokens),
+    outputTokens: Math.max(0, next.outputTokens - prev.outputTokens),
+    reasoningOutputTokens: Math.max(0, next.reasoningOutputTokens - prev.reasoningOutputTokens),
+    totalTokens: Math.max(0, next.totalTokens - prev.totalTokens),
+  };
 }
 
 function newState() {
@@ -82,6 +122,10 @@ function newState() {
     lastLegacyUserMessage: null,
     patchSequence: 0,
     lastEventAt: null,
+    tokenUsage: null,
+    prevTotalUsage: null,
+    currentTurnId: null,
+    turnUsage: new Map(),
   };
 }
 
@@ -112,9 +156,16 @@ function finishActiveCommand(state, raw) {
 export function applyRolloutEvent(state, event) {
   if (!event || typeof event !== "object") return state;
   if (typeof event.timestamp === "string") state.lastEventAt = event.timestamp;
+  const parsedEventMs = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+  const eventMs = Number.isFinite(parsedEventMs) && parsedEventMs > 0 ? parsedEventMs : 0;
   const payload = event.payload || {};
   if (event.type === "event_msg" && payload.type === "task_started") {
     state.active = true;
+    state.currentTurnId = payload.turn_id || null;
+    if (state.currentTurnId) {
+      state.turnUsage.set(state.currentTurnId, emptyUsage());
+      while (state.turnUsage.size > 500) state.turnUsage.delete(state.turnUsage.keys().next().value);
+    }
     state.itemIndex.clear();
     state.commandCalls.clear();
     state.activeCommandId = null;
@@ -129,6 +180,34 @@ export function applyRolloutEvent(state, event) {
       items: [],
       ...(Number.isFinite(payload.started_at) ? { startedAt: payload.started_at } : {}),
     };
+    return state;
+  }
+  if (event.type === "event_msg" && payload.type === "token_count" && payload.info && typeof payload.info === "object") {
+    const info = payload.info;
+    const total = normalizeUsage(info.total_token_usage);
+    const last = normalizeUsage(info.last_token_usage);
+    const modelContextWindow = Number(info.model_context_window) || state.tokenUsage?.modelContextWindow || 0;
+    if (total || last) {
+      state.tokenUsage = {
+        ...(total ? { total } : {}),
+        ...(last ? { last } : {}),
+        modelContextWindow,
+      };
+      let delta = null;
+      if (total && state.prevTotalUsage && total.totalTokens >= state.prevTotalUsage.totalTokens) {
+        delta = subtractUsage(total, state.prevTotalUsage);
+      } else if (last) {
+        delta = last;
+      } else if (total) {
+        delta = total;
+      }
+      if (state.currentTurnId && delta && delta.totalTokens > 0) {
+        const bucket = state.turnUsage.get(state.currentTurnId) || emptyUsage();
+        addUsage(bucket, delta);
+        state.turnUsage.set(state.currentTurnId, bucket);
+      }
+      if (total) state.prevTotalUsage = total;
+    }
     return state;
   }
   if (!state.turn) return state;
@@ -151,7 +230,13 @@ export function applyRolloutEvent(state, event) {
   if (event.type === "event_msg" && payload.type === "item_completed" &&
       payload.turn_id === state.turn.id && payload.item?.type === "UserMessage" && payload.item.id) {
     const { id, content } = payload.item;
-    const item = { id, type: "userMessage", content, status: "completed" };
+    const item = {
+      id,
+      type: "userMessage",
+      content,
+      status: "completed",
+      ...(eventMs > 0 ? { startedAtMs: eventMs, completedAtMs: eventMs } : {}),
+    };
     const legacy = state.lastLegacyUserMessage;
     state.hasCompletedUserMessages = true;
     state.lastLegacyUserMessage = null;
@@ -177,6 +262,7 @@ export function applyRolloutEvent(state, event) {
         type: "userMessage",
         content: [{ type: "text", text }],
         status: "completed",
+        ...(eventMs > 0 ? { startedAtMs: eventMs, completedAtMs: eventMs } : {}),
       });
       state.lastLegacyUserMessage = { id, text };
     }
@@ -202,7 +288,7 @@ export function applyRolloutEvent(state, event) {
     return state;
   }
   if (event.type !== "response_item") return state;
-  const message = messageItem(payload);
+  const message = messageItem(payload, eventMs);
   if (message) { upsertItem(state, message); return state; }
   const reasoning = reasoningItem(payload);
   if (reasoning) { upsertItem(state, reasoning); return state; }
@@ -239,7 +325,7 @@ export function parseRollout(text) {
 export class LiveSessionStore {
   #entries = new Map();
 
-  read(path) {
+  #sync(path) {
     let entry = this.#entries.get(path);
     const fd = openSync(path, "r");
     try {
@@ -248,7 +334,7 @@ export class LiveSessionStore {
       const ino = st.ino;
       const mtimeMs = st.mtimeMs;
       if (!entry || size < entry.offset || (entry.ino && ino && entry.ino !== ino)) {
-        entry = { offset: 0, ino, size: 0, mtimeMs: 0, remainder: "", decoder: new StringDecoder("utf8"), state: newState(), cachedSnapshot: null };
+        entry = { offset: 0, ino, size: 0, mtimeMs: 0, remainder: "", decoder: new StringDecoder("utf8"), state: newState(), cachedSnapshot: null, cachedUsage: null };
       }
       let changed = false;
       if (size > entry.offset) {
@@ -283,13 +369,27 @@ export class LiveSessionStore {
           turn: entry.state.active && entry.state.turn ? structuredClone(entry.state.turn) : null,
         };
       }
+      if (changed || !entry.cachedUsage) {
+        entry.cachedUsage = {
+          tokenUsage: entry.state.tokenUsage ? structuredClone(entry.state.tokenUsage) : null,
+          turnUsage: Object.fromEntries(entry.state.turnUsage),
+        };
+      }
       this.#entries.delete(path);
       this.#entries.set(path, entry);
       while (this.#entries.size > MAX_CACHED_SESSIONS) {
         this.#entries.delete(this.#entries.keys().next().value);
       }
-      return entry.cachedSnapshot;
+      return entry;
     } finally { closeSync(fd); }
+  }
+
+  read(path) {
+    return this.#sync(path).cachedSnapshot;
+  }
+
+  readUsage(path) {
+    return this.#sync(path).cachedUsage;
   }
 
   clear() { this.#entries.clear(); }

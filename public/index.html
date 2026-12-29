@@ -96,12 +96,17 @@ __STYLES__
     </div>
   </aside>
   <main class="conversation-shell">
+    <div class="conversation-view-tabs" id="conversationViewTabs" role="tablist" aria-label="Conversation view" hidden>
+      <button type="button" class="conv-view-tab active" id="viewTabChat" role="tab" aria-selected="true" aria-controls="conversation" data-conv-view="chat">Chat</button>
+      <button type="button" class="conv-view-tab" id="viewTabTrace" role="tab" aria-selected="false" aria-controls="traceView" data-conv-view="trace">Trace <span class="conv-trace-count" id="traceStepCount"></span></button>
+    </div>
     <section class="conversation" id="conversation">
       <div class="empty-state" id="emptyState">
         <span id="emptyCodexMark"></span>
         <h1>What can I help?</h1>
       </div>
     </section>
+    <section class="trace-view" id="traceView" role="tabpanel" aria-labelledby="viewTabTrace" hidden></section>
     <nav class="turn-minimap" id="turnMinimap" aria-label="Turn navigation" hidden></nav>
     <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" title="Scroll to bottom" aria-label="Scroll to bottom" hidden><span class="icon-slot" data-icon="chevronDown"></span></button>
     <div class="composer-dock" id="composerDock">
