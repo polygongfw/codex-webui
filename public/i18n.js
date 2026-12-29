@@ -185,6 +185,9 @@ Object.assign(ZH_CN, {
   "Task completed": "任务完成",
   "Browser notifications are blocked": "浏览器通知已被阻止",
   "Theme": "主题",
+  "Color scheme": "配色方案",
+  "Light": "浅色",
+  "Dark": "深色",
   "System": "系统",
   "Language": "语言",
   "Interface language": "界面语言",
@@ -257,6 +260,7 @@ Object.assign(ZH_CN, {
   "Thought": "已思考",
   "Running command": "正在运行命令",
   "Ran command": "已运行命令",
+  "Ran a command": "已运行命令",
   "Command failed": "命令运行失败",
   "Editing files": "正在编辑文件",
   "Edited a file": "已编辑 1 个文件",
@@ -392,10 +396,45 @@ Object.assign(ZH_CN, {
   "Log out?": "确定要退出登录吗？",
   "Copy": "复制",
   "Copied": "已复制",
+  "Copy failed": "复制失败",
   "Close": "关闭",
+  "Reason": "原因",
+  "Edit files": "编辑文件",
+  "Allow": "允许",
+  "Untitled task": "未命名任务",
+  "Scroll to bottom": "回到底部",
+  "Task locked in another app": "任务正在其他应用中运行",
+  "This task is open in another Codex app or CLI": "此任务正在电脑端 Codex 中打开",
+  "Fork it to continue chatting here with the full conversation history.": "可一键分叉并继续发送，保留完整上下文继续对话。",
+  "Dismiss": "取消",
+  "Fork & send": "分叉并继续发送",
+  "Forking…": "正在分叉…",
+  "Forked task and sent message": "已分叉任务并继续发送",
+  "Could not fork task": "分叉任务失败",
   "Switch mode, current mode: Codex": "切换模式，当前模式：Codex",
   "Show all": "显示全部",
   "Approval required": "需要审批",
+  "Approval options": "审批选项",
+  "Allow ChatGPT to use additional permissions?": "允许 ChatGPT 使用额外权限吗？",
+  "Generating image": "正在生成图片",
+  "Image generation failed": "图片生成失败",
+  "No active task": "没有活动任务",
+  "Loading page...": "正在加载页面…",
+  "Loading page…": "正在加载页面…",
+  "Loaded. If the page is blank, open it in a new tab.": "已加载。如果页面为空白，请在新标签页中打开。",
+  "Page could not be loaded": "页面无法加载",
+  "Page may have blocked embedding": "该页面可能禁止嵌入显示",
+  "Invalid address": "无效地址",
+  "Review patch failed": "应用审阅补丁失败",
+  "Could not load side task": "无法加载子任务",
+  "No branch": "无分支",
+  "Cannot browse folder": "无法浏览文件夹",
+  "Cannot load account": "无法加载账户信息",
+  "File search unavailable": "文件搜索不可用",
+  "Codex error": "Codex 错误",
+  "Plus plan": "Plus 套餐",
+  "Amazon Bedrock": "Amazon Bedrock",
+  "Changed file": "已更改的文件",
   "Could not connect to Codex": "无法连接到 Codex",
   "Working directory unavailable": "工作目录不可用",
   "Invalid image source": "无效的图片地址",
@@ -403,7 +442,27 @@ Object.assign(ZH_CN, {
   "Please wait for the current request to finish.": "请等待当前请求完成。",
 });
 
+const ACTIVITY_CLAUSE_ZH = {
+  "edited a file": "已编辑 1 个文件",
+  "edited files": "已编辑文件",
+  "read files": "已读取文件",
+  "ran a command": "已运行命令",
+  "ran commands": "已运行多个命令",
+  "searched the web": "已搜索网页",
+  "viewed images": "已查看图片",
+};
+
 const ZH_CN_PATTERNS = [
+  [/^(?:Edited a file|Edited files|Read files|Ran a command|Ran commands|Searched the web|Viewed images)(?:, (?:edited a file|edited files|read files|ran a command|ran commands|searched the web|viewed images))*(?: and (?:edited a file|edited files|read files|ran a command|ran commands|searched the web|viewed images))$/, match => match[0].split(/, | and /).map(part => ACTIVITY_CLAUSE_ZH[part.toLowerCase()] || part).join("、")],
+  [/^Allow ChatGPT to edit the following files?\?$/, () => "允许 ChatGPT 编辑以下文件吗？"],
+  [/^Allow ChatGPT to view and edit the contents of (.+)\?$/, match => `允许 ChatGPT 查看并编辑 ${match[1]} 的内容吗？`],
+  [/^Allow ChatGPT to connect to (.+)\?$/, match => `允许 ChatGPT 连接到 ${match[1] === "the internet" ? "互联网" : match[1]} 吗？`],
+  [/^(.+) isn't on the current network allowlist\.?$/, match => `${match[1]} 不在当前网络允许列表中`],
+  [/^View image: (.+)$/, match => `查看图片：${match[1]}`],
+  [/^Preview (.+)$/, match => `预览 ${match[1]}`],
+  [/^Download (.+)$/, match => `下载 ${match[1]}`],
+  [/^Open (.+):(\d+)$/, match => `打开 ${match[1]}:${match[2]}`],
+  [/^Always allow (.+)$/, match => `始终允许 ${match[1]}`],
   [/^(\d+) changed files?$/, match => `${match[1]} 个文件已更改`],
   [/^Review (\d+) changed files?$/, match => `审阅 ${match[1]} 个已更改文件`],
   [/^Load earlier messages \((\d+)\)$/, match => `加载更早的消息（${match[1]}）`],
@@ -420,9 +479,9 @@ const ZH_CN_PATTERNS = [
   [/^(\d+)k \/ (\d+)k tokens used$/, match => `已使用 ${match[1]}k / ${match[2]}k 令牌`],
   [/^(\d+) images$/, match => `${match[1]} 张图片`],
   [/^(\d+) side tasks?$/, match => `${match[1]} 个子任务`],
-  [/^Ran (?!into\b)(.+)$/, match => `已运行 ${match[1]}`],
-  [/^Stopped (.+)$/, match => `已停止 ${match[1]}`],
-  [/^Exit code (\d+)$/, match => `退出码 ${match[1]}`],
+  [/^Ran (?!into\b)(.+)$/s, match => `已运行 ${match[1]}`],
+  [/^Stopped (.+)$/s, match => `已停止 ${match[1]}`],
+  [/^Exit code (-?\d+)$/, match => `退出码 ${match[1]}`],
   [/^What can I help with in (.+)\?$/, match => `我能为 ${match[1]} 做些什么？`],
   [/^Remove (.+)$/, match => `移除 ${match[1]}`],
 ];
@@ -450,8 +509,14 @@ export function translate(message, locale = "en", values = {}) {
   return source;
 }
 
-export function createI18n({ storage = globalThis.localStorage, languages = globalThis.navigator?.languages || [] } = {}) {
-  let preference = storage?.getItem?.(LOCALE_STORAGE_KEY) || "system";
+function safeLocalStorage() {
+  try { return globalThis.localStorage; } catch { return null; }
+}
+
+export function createI18n({ storage, languages = globalThis.navigator?.languages || [] } = {}) {
+  const store = storage === undefined ? safeLocalStorage() : storage;
+  let preference = "system";
+  try { preference = store?.getItem?.(LOCALE_STORAGE_KEY) || "system"; } catch {}
   if (!LOCALE_PREFERENCES.includes(preference)) preference = "system";
   let locale = resolveLocale(preference, languages);
   const listeners = new Set();
@@ -463,7 +528,7 @@ export function createI18n({ storage = globalThis.localStorage, languages = glob
       if (!LOCALE_PREFERENCES.includes(next)) return false;
       preference = next;
       locale = resolveLocale(preference, languages);
-      storage?.setItem?.(LOCALE_STORAGE_KEY, preference);
+      try { store?.setItem?.(LOCALE_STORAGE_KEY, preference); } catch {}
       for (const listener of listeners) listener(locale, preference);
       return true;
     },
@@ -581,7 +646,16 @@ export function createDomI18n(i18n, { root = globalThis.document } = {}) {
   }
 
   function translateSubtree(node) {
-    if (!node || isExcluded(node)) return;
+    if (!node) return;
+    if (isExcluded(node)) {
+      if (node.nodeType === 1 && node.firstElementChild && node.querySelectorAll) {
+        const isStreamedNonPre = node.tagName !== "PRE" && !node.classList?.contains?.("code-block") && !node.classList?.contains?.("message-text") && Boolean(node.closest?.(".message-text"));
+        if (!isStreamedNonPre) {
+          for (const island of node.querySelectorAll("[data-i18n-ui]")) translateSubtree(island);
+        }
+      }
+      return;
+    }
     if (node.nodeType === 3) {
       translateTextNode(node);
       return;
@@ -603,10 +677,13 @@ export function createDomI18n(i18n, { root = globalThis.document } = {}) {
 
   const observer = MutationObserverApi ? new MutationObserverApi(records => {
     for (const record of records) {
-      if (isExcluded(record.target)) continue;
-      if (record.type === "characterData") translateTextNode(record.target);
-      else if (record.type === "attributes") translateElementAttributes(record.target);
-      else for (const node of record.addedNodes) translateSubtree(node);
+      if (record.type === "characterData") {
+        if (!isExcluded(record.target)) translateTextNode(record.target);
+      } else if (record.type === "attributes") {
+        if (!isExcluded(record.target)) translateElementAttributes(record.target);
+      } else {
+        for (const node of record.addedNodes) translateSubtree(node);
+      }
     }
   }) : null;
   observer?.observe(root.documentElement || root, {

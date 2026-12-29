@@ -207,13 +207,21 @@ function startCodex() {
   if (shuttingDown) return;
   if (codex && codex.exitCode === null) return;
   if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
-  const child = spawn("codex", ["app-server", "--stdio"], {
-    cwd: defaultCwd,
-    env: process.env,
-    stdio: ["pipe", "pipe", "pipe"],
-    detached: process.platform !== "win32",
-    shell: process.platform === "win32" && /\.cmd$/i.test(process.env.CODEX_BIN || ""),
-  });
+  const codexBin = process.env.CODEX_BIN || "codex";
+  const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(codexBin);
+  const child = isWinCmd
+    ? spawn("cmd.exe", ["/d", "/s", "/c", `""${codexBin}" app-server --stdio"`], {
+        cwd: defaultCwd,
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsVerbatimArguments: true,
+      })
+    : spawn(codexBin, ["app-server", "--stdio"], {
+        cwd: defaultCwd,
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+      });
   codex = child;
   connected = false;
   stdoutBuffer = "";
@@ -367,7 +375,7 @@ function recordFileChangeDiff({ threadId, turnId, changes }: any) {
 }
 
 function recordReviewDiffsFromRpc(method: string, params: any, result: any) {
-  if (!["thread/read", "thread/resume", "thread/turns/list"].includes(method)) return;
+  if (!["thread/read", "thread/resume", "thread/turns/list", "thread/fork"].includes(method)) return;
   const threadId = result?.thread?.id || params?.threadId;
   const turns = result?.thread?.turns || result?.data || [];
   if (typeof threadId !== "string" || !Array.isArray(turns)) return;
@@ -433,7 +441,7 @@ async function dispatchBrowserMessage(message: any) {
       if (result && typeof result === "object") {
         if (message.method === "thread/list" && Array.isArray(result.data)) {
           result.data = await sidebarProjects.group(result.data, resolve(codexSessionsRoot, ".."));
-        } else if ((message.method === "thread/start" || message.method === "thread/read") && result.thread) {
+        } else if ((message.method === "thread/start" || message.method === "thread/read" || message.method === "thread/fork") && result.thread) {
           [result.thread] = await sidebarProjects.group([result.thread], resolve(codexSessionsRoot, ".."));
         }
         recordThreadPathsFromRpc(result);
@@ -517,8 +525,15 @@ const loginAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
 let globalLoginAttempts = { count: 0, resetAt: 0 };
 
 function clientRateKey(req: IncomingMessage) {
-  const xff = typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"].split(",")[0].trim() : "";
-  return xff || req.socket.remoteAddress || "unknown";
+  if (process.env.CODEX_WEBUI_TRUST_PROXY === "1") {
+    const xff = typeof req.headers["x-forwarded-for"] === "string"
+      ? req.headers["x-forwarded-for"].split(",").map(s => s.trim()).filter(Boolean)
+      : [];
+    if (xff.length) return xff[xff.length - 1];
+    const realIp = typeof req.headers["x-real-ip"] === "string" ? req.headers["x-real-ip"].trim() : "";
+    if (realIp) return realIp;
+  }
+  return req.socket.remoteAddress || "unknown";
 }
 
 function checkLoginRateLimit(req: IncomingMessage): number {
@@ -662,6 +677,17 @@ function loadStaticAsset(file: string) {
   return entry;
 }
 
+function ifNoneMatchMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  const normalize = (value: string) => value.trim().replace(/^W\//i, "");
+  const target = normalize(etag);
+  return raw.split(",").some(item => {
+    const candidate = item.trim();
+    return candidate === "*" || normalize(candidate) === target;
+  });
+}
+
 function sendStaticBuffer(req: IncomingMessage, res: ServerResponse, file: string, cacheControl: string) {
   const ext = extname(file).toLowerCase();
   const contentType = mime[ext] || "application/octet-stream";
@@ -672,7 +698,7 @@ function sendStaticBuffer(req: IncomingMessage, res: ServerResponse, file: strin
     "cache-control": cacheControl,
     etag: asset.etag,
   };
-  if (req.headers["if-none-match"] === asset.etag) {
+  if (ifNoneMatchMatches(req.headers["if-none-match"], asset.etag)) {
     res.writeHead(304, baseHeaders);
     res.end();
     return;
@@ -814,6 +840,14 @@ const server = createServer(async (req, res) => {
   }
   if (url.pathname === "/api/auth/logout") {
     if (req.method !== "POST") { sendAuthError(res, 405, "Method not allowed", { allow: "POST" }); return; }
+    const fetchSite = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].toLowerCase() : "";
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+    const hostHeader = typeof req.headers.host === "string" ? req.headers.host : "";
+    let sameOrigin = fetchSite !== "cross-site";
+    if (sameOrigin && origin && hostHeader) {
+      try { sameOrigin = new URL(origin).host.toLowerCase() === hostHeader.toLowerCase(); } catch { sameOrigin = false; }
+    }
+    if (!sameOrigin) { sendAuthError(res, 403, "Cross-origin logout request was rejected"); return; }
     sendJson(res, 200, { ok: true }, { "set-cookie": clearPasswordSessionCookie({ secure: isSecureCookieRequest(req) }) });
     return;
   }
@@ -1004,14 +1038,14 @@ const server = createServer(async (req, res) => {
     }
     const reserve = declaredLength || maxBytes;
     const currentUploadBytes = await pruneUploadDirAsync(inFlightUploadBytes + reserve);
-    if (currentUploadBytes + inFlightUploadBytes + declaredLength > UPLOAD_DIR_MAX_BYTES) {
+    if (currentUploadBytes + inFlightUploadBytes + reserve > UPLOAD_DIR_MAX_BYTES) {
       req.destroy();
       return reply(507, { error: "Upload storage limit reached" }, { connection: "close" });
     }
     let directory: string | undefined;
     let filePath: string | undefined;
     let writeStream: ReturnType<typeof createWriteStream> | undefined;
-    let reserved = declaredLength;
+    let reserved = reserve;
     inFlightUploadBytes += reserved;
     const timer = setTimeout(() => { req.destroy(new Error("Upload timed out")); }, UPLOAD_TIMEOUT_MS);
     try {
@@ -1383,6 +1417,7 @@ terminalWss.on("connection", (client, req) => {
 });
 
 async function buildFrontendBundles() {
+  if (process.env.CODEX_WEBUI_SKIP_INITIAL_BUILD === "1") return;
   const targets = [
     { entry: "app.js", naming: "app.bundle.js", format: "esm" as const },
     { entry: "terminal-runtime.js", naming: "terminal.bundle.js", format: "esm" as const },

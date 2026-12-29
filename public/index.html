@@ -3,10 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
 __STARTUP__
-<script src="/head-init.js"></script>
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#181818" media="(prefers-color-scheme: dark)">
+<script src="/head-init.js"></script>
 <title>Codex WebUI</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
@@ -47,6 +48,7 @@ __STYLES__
   </header>
 
   <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
+  <div class="sheet-backdrop" id="sheetBackdrop" aria-hidden="true" hidden></div>
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-top">
       <button class="sidebar-row new-task" id="newTask" type="button"><span class="icon-slot" data-icon="plus"></span><span>New chat</span><kbd>⌘K</kbd></button>
@@ -94,7 +96,19 @@ __STYLES__
         <h1>What can I help?</h1>
       </div>
     </section>
-    <div class="composer-dock">
+    <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" title="Scroll to bottom" aria-label="Scroll to bottom" hidden><span class="icon-slot" data-icon="chevronDown"></span></button>
+    <div class="composer-dock" id="composerDock">
+      <div class="thread-lock-banner" id="threadLockBanner" role="region" aria-label="Task locked in another app" hidden>
+        <span class="icon-slot thread-lock-icon" data-icon="gitBranch"></span>
+        <div class="thread-lock-copy">
+          <strong>This task is open in another Codex app or CLI</strong>
+          <span>Fork it to continue chatting here with the full conversation history.</span>
+        </div>
+        <div class="thread-lock-actions">
+          <button type="button" class="thread-lock-dismiss" id="threadLockDismiss">Dismiss</button>
+          <button type="button" class="thread-lock-fork" id="threadLockFork">Fork &amp; send</button>
+        </div>
+      </div>
       <form class="composer" id="composer">
         <div class="composer-autocomplete" id="composerAutocomplete" role="listbox" aria-label="Composer suggestions" hidden></div>
         <div class="composer-context-tray" id="composerContextTray" aria-label="Attached context" hidden></div>
@@ -283,6 +297,7 @@ __STYLES__
           <span class="settings-switch" aria-hidden="true"></span>
         </label>
         <div class="settings-section-title settings-section-spaced">Appearance</div>
+        <label class="settings-row settings-select-row"><span><strong>Theme</strong><small>Color scheme</small></span><select class="settings-select" id="themeSelect"><option value="system">System default</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
         <label class="settings-row settings-select-row"><span><strong>Language</strong><small>Interface language</small></span><select class="settings-select" id="languageSelect"><option value="system">System default</option><option value="zh-CN">简体中文</option><option value="en">English</option></select></label>
       </section>
       <section class="settings-page" data-settings-content="profile" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Profile</h1></header><div class="settings-account-identity"><span class="account-avatar account-initials" id="settingsAccountAvatar">?</span><span><strong id="settingsAccountName">Settings</strong><small id="settingsAccountMeta"></small></span></div></section>

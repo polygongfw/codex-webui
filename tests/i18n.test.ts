@@ -39,6 +39,18 @@ describe("WebUI i18n", () => {
     expect(translate("Loading more chats…", "zh-CN")).toBe("正在加载更多对话…");
     expect(translate("Retry loading earlier messages", "zh-CN")).toBe("加载失败，点击重试");
     expect(translate("172 chats", "zh-CN")).toBe("172 个对话");
+    expect(translate("Edited a file and ran a command", "zh-CN")).toBe("已编辑 1 个文件、已运行命令");
+    expect(translate("Read files, edited files and ran commands", "zh-CN")).toBe("已读取文件、已编辑文件、已运行多个命令");
+    expect(translate("Reason", "zh-CN")).toBe("原因");
+    expect(translate("Fork & send", "zh-CN")).toBe("分叉并继续发送");
+    expect(translate("Success", "zh-CN")).toBe("成功");
+    expect(translate("Ran a command", "zh-CN")).toBe("已运行命令");
+    expect(translate("Exit code -1", "zh-CN")).toBe("退出码 -1");
+    expect(translate("Ran git status\nnpm test", "zh-CN")).toBe("已运行 git status\nnpm test");
+    const brokenStorage = { getItem() { throw new Error("SecurityError"); }, setItem() { throw new Error("QuotaExceededError"); } };
+    const safeI18n = createI18n({ storage: brokenStorage as unknown as Storage, languages: ["zh-CN"] });
+    expect(safeI18n.locale).toBe("zh-CN");
+    expect(safeI18n.setPreference("en")).toBe(true);
   });
 
   test("translates dynamic interface text without changing conversation content", async () => {
@@ -67,6 +79,19 @@ describe("WebUI i18n", () => {
     expect(button.title).toBe("Open settings");
     expect(status.textContent).toBe("Running command");
     expect(dom.window.document.querySelector("#ui-output")!.textContent).toBe("Image unavailable");
+
+    // Streamed code blocks insert <pre> directly inside an already-excluded .message-text.
+    // Nested [data-i18n-ui] controls (like Copy) must still translate!
+    i18n.setPreference("zh-CN");
+    const pre = dom.window.document.createElement("pre");
+    pre.className = "code-block";
+    pre.innerHTML = '<button type="button" class="code-copy-button" data-copy-code data-i18n-ui aria-label="Copy">Copy</button><code>const x = 1;</code>';
+    dom.window.document.querySelector(".message-text")!.append(pre);
+    await new Promise(resolve => dom.window.setTimeout(resolve, 0));
+    const copyBtn = pre.querySelector<HTMLButtonElement>("[data-copy-code]")!;
+    expect(copyBtn.textContent).toBe("复制");
+    expect(copyBtn.getAttribute("aria-label")).toBe("复制");
+    expect(pre.querySelector("code")!.textContent).toBe("const x = 1;");
     binding.disconnect();
   });
 });

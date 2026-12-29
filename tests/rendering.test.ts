@@ -7,7 +7,9 @@ describe("assistant Markdown and LaTeX rendering", () => {
     expect(html).toContain("<h2>Result</h2>");
     expect(html).toContain("<li>one</li>");
     expect(html).toContain('class="language-ts"');
+    expect(html).toContain('data-lang="ts"');
     expect(html).toContain("const x = 1 &lt; 2;");
+    expect(html).not.toContain("<p><pre");
   });
 
   test("renders inline and display LaTeX with KaTeX markup", () => {

@@ -31,7 +31,7 @@ const children = commands.map(command => ({
   ...command,
   process: Bun.spawn(command.args, {
     cwd: root,
-    env: process.env,
+    env: command.name === "server" ? { ...process.env, CODEX_WEBUI_SKIP_INITIAL_BUILD: "1" } : process.env,
     stdin: "ignore",
     stdout: "inherit",
     stderr: "inherit",

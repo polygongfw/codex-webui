@@ -282,9 +282,11 @@ const renderFormula = (formula, displayMode, nonce, protectedBlocks) => {
 };
 
 function renderCodeBlock(lang, code) {
-  const safeLang = escapeHtml((lang || "text").trim().split(/\s+/)[0] || "text");
+  const rawLang = (lang || "").trim().split(/\s+/)[0] || "";
+  const safeLang = escapeHtml(rawLang || "text");
+  const langAttr = rawLang && rawLang.toLowerCase() !== "text" ? ` data-lang="${safeLang}"` : "";
   const cleanCode = escapeHtml(code.replace(/\n$/, ""));
-  return `<pre class="code-block"><button type="button" class="code-copy-button" data-copy-code aria-label="Copy">Copy</button><code class="language-${safeLang}">${cleanCode}</code></pre>`;
+  return `<pre class="code-block"${langAttr}><button type="button" class="code-copy-button" data-copy-code data-i18n-ui aria-label="Copy">Copy</button><code class="language-${safeLang}">${cleanCode}</code></pre>`;
 }
 
 // Protect fenced (```/~~~, including info strings and unclosed trailing fences),
@@ -419,7 +421,7 @@ export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
   html = renderLinks(renderImages(html, cwd), cwd);
   // Avoid invalid <p><pre>...</pre></p> nesting for stashed block code elements.
   html = html.replace(new RegExp(`<p>\\s*(\\uE000${nonce}_(\\d+)\\uE001)\\s*</p>`, "g"), (whole, token, index) => (
-    /^<pre class="code-block">/.test(protectedBlocks[Number(index)] || "") ? token : whole
+    /^<pre class="code-block"(?:\s|>)/.test(protectedBlocks[Number(index)] || "") ? token : whole
   ));
   html = html.replace(new RegExp(`\\uE000${nonce}_(\\d+)\\uE001`, "g"), (_, index) => protectedBlocks[Number(index)] || "");
   return stripCjkSentinels(html);
