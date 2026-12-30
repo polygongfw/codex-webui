@@ -1097,8 +1097,33 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 .action-sheet-handle{display:none;width:36px;height:4px;margin:0 auto 4px;border-radius:99px;background:color-mix(in srgb,var(--app-text) 20%,transparent)}
 .action-sheet-title{margin:0;padding:2px 8px 6px;font:600 14px/1.35 var(--ui);color:var(--app-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid color-mix(in srgb,var(--app-border) 70%,transparent)}
 .action-sheet-list{display:flex;flex-direction:column;gap:2px}
-.action-sheet-row{width:100%;min-height:44px;display:flex;align-items:center;gap:10px;padding:0 10px;border:0;border-radius:10px;background:transparent;color:var(--app-text);font:500 14px/1.3 var(--ui);text-align:left}
+.action-sheet-row{width:100%;min-height:40px;display:flex;align-items:center;gap:10px;padding:0 10px;border:0;border-radius:10px;background:transparent;color:var(--app-text);font:500 14px/1.3 var(--ui);text-align:left}
 .action-sheet-row .icon-slot,.action-sheet-row svg{width:16px;height:16px;flex:0 0 16px}
+.action-sheet-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.action-sheet-kbd{display:none;flex:0 0 auto;min-width:20px;padding:1px 5px;border-radius:5px;color:var(--app-text-tertiary);font:500 11px/1.3 var(--mono);text-align:center}
+@media(hover:hover) and (pointer:fine){.action-sheet-kbd{display:inline-block}}
+.action-sheet-chevron{color:var(--app-text-tertiary);width:14px!important;height:14px!important;flex:0 0 14px!important}
+.action-sheet-check{color:var(--app-link);width:15px!important;height:15px!important;flex:0 0 15px!important}
+.action-sheet-sep{height:1px;margin:4px 6px;background:color-mix(in srgb,var(--app-border) 75%,transparent)}
+.action-sheet-view[hidden]{display:none}
+.action-sheet-subhead{display:flex;align-items:center;gap:6px;padding:2px 2px 6px;border-bottom:1px solid color-mix(in srgb,var(--app-border) 70%,transparent);margin-bottom:4px}
+.action-sheet-subhead strong{font:600 13.5px/1.3 var(--ui);color:var(--app-text)}
+.action-sheet-back{width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:8px;background:transparent;color:var(--app-text-secondary)}
+@media(hover:hover) and (pointer:fine){.action-sheet-back:hover{background:var(--app-hover);color:var(--app-text)}}
+.action-sheet-empty{padding:14px 10px;text-align:center;color:var(--app-text-tertiary);font:12.5px/1.4 var(--ui)}
+.action-sheet-section-form{display:flex;align-items:center;gap:6px;padding-top:8px;margin-top:4px;border-top:1px solid color-mix(in srgb,var(--app-border) 70%,transparent)}
+.action-sheet-section-form input{min-width:0;flex:1;height:34px;padding:0 10px;border:1px solid var(--app-border-default);border-radius:9px;background:var(--app-input);color:var(--app-text);font:13px/1 var(--ui);outline:0}
+.action-sheet-section-form input:focus{border-color:var(--app-link)}
+.action-sheet-section-form button{flex:0 0 auto;height:34px;padding:0 10px;border:0;border-radius:9px;background:var(--app-text);color:var(--app-main);font:500 12.5px/1 var(--ui);white-space:nowrap}
+.action-sheet-section-form button:disabled{opacity:.45;cursor:default}
+.sidebar-archived-toggle{margin-top:1px;color:var(--app-text-secondary);font-size:13px}
+.sidebar-archived-toggle[aria-pressed="true"]{background:var(--app-selection);color:var(--app-text);font-weight:500}
+.thread-item.is-unread:not(.needs-approval)::before{content:"";position:absolute;left:14px;width:6px;height:6px;border-radius:50%;background:var(--app-link)}
+.thread-item.is-unread .thread-name{font-weight:600;color:var(--app-text)}
+.thread-section-badge{flex:0 1 auto;max-width:72px;padding:1px 5px;border-radius:999px;background:var(--app-fog);color:var(--app-text-tertiary);font:500 10px/1.3 var(--ui);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mobile-device .action-sheet-row{min-height:44px}
+@media(hover:none),(pointer:coarse){.action-sheet-row{min-height:44px}}
+.mobile-device .action-sheet-section-form input,.mobile-device .action-sheet-section-form button{height:38px}
 @media(hover:hover) and (pointer:fine){.action-sheet-row:hover{background:var(--app-hover)}}
 .action-sheet-row:active{background:var(--app-hover)}
 .action-sheet-row.is-danger{color:var(--danger)}

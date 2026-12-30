@@ -820,9 +820,29 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
         const cleanName = Array.from(String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 110).join("");
         if (!cleanName) throw new Error("Invalid chat title");
         params = { threadId: params.threadId.trim(), name: cleanName };
-      } else if (message.method === "thread/compact/start") {
-        if (typeof params.threadId !== "string" || !params.threadId.trim()) throw new Error("Invalid thread id");
-        params = { threadId: params.threadId.trim() };
+      } else if (message.method === "thread/compact/start" || message.method === "thread/archive" || message.method === "thread/unarchive") {
+        const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+        if (!cleanId || cleanId.length > 256 || /[\u0000-\u001f\u007f]/.test(cleanId)) throw new Error("Invalid thread id");
+        params = { threadId: cleanId };
+      } else if (message.method === "threadSection/list") {
+        const rawLimit = Number(params.limit);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
+        params = {
+          limit,
+          ...(typeof params.cursor === "string" && params.cursor ? { cursor: params.cursor } : {}),
+        };
+      } else if (message.method === "threadSection/create") {
+        const cleanSection = Array.from(String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 60).join("");
+        if (!cleanSection) throw new Error("Invalid section name");
+        params = { name: cleanSection };
+      } else if (message.method === "thread/section/move") {
+        const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+        if (!cleanId || cleanId.length > 256 || /[\u0000-\u001f\u007f]/.test(cleanId)) throw new Error("Invalid thread id");
+        const rawSec = params.sectionId === null ? null : (typeof params.sectionId === "string" ? params.sectionId.trim() : undefined);
+        if (rawSec === undefined || (rawSec !== null && (!rawSec || rawSec.length > 256 || /[\u0000-\u001f\u007f]/.test(rawSec)))) throw new Error("Invalid section id");
+        const rawBefore = typeof params.beforeThreadId === "string" ? params.beforeThreadId.trim() : "";
+        const beforeThreadId = rawBefore && rawBefore.length <= 256 && !/[\u0000-\u001f\u007f]/.test(rawBefore) ? rawBefore : null;
+        params = { threadId: cleanId, sectionId: rawSec, ...(beforeThreadId ? { beforeThreadId } : {}) };
       } else if (message.method === "mcpServerStatus/list") {
         params = {
           detail: "toolsAndAuthOnly",
