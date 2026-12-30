@@ -198,4 +198,29 @@ describe("Desktop-style live session reader", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("readUsageAsync matches readUsage across initial and incremental appends", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-usage-async-"));
+    const path = join(dir, "rollout.jsonl");
+    const store = new LiveSessionStore();
+    try {
+      writeFileSync(path,
+        line("event_msg", { type: "task_started", turn_id: "t1", started_at: 100 })
+        + line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 500, cached_input_tokens: 300, output_tokens: 100, total_tokens: 600 }, last_token_usage: { input_tokens: 500, cached_input_tokens: 300, output_tokens: 100, total_tokens: 600 }, model_context_window: 8000 } }),
+      );
+      const [a, b] = await Promise.all([store.readUsageAsync(path), store.readUsageAsync(path)]);
+      expect(a).toEqual(b);
+      expect(a.turnUsage.t1.totalTokens).toBe(600);
+      appendFileSync(path,
+        line("event_msg", { type: "task_complete", turn_id: "t1", completed_at: 102 })
+        + line("event_msg", { type: "task_started", turn_id: "t2", started_at: 110 })
+        + line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 300, total_tokens: 1800 }, last_token_usage: { input_tokens: 1000, cached_input_tokens: 900, output_tokens: 200, total_tokens: 1200 }, model_context_window: 8000 } }),
+      );
+      const next = await store.readUsageAsync(path);
+      expect(next.turnUsage.t2.totalTokens).toBe(1200);
+      expect(next).toEqual(store.readUsage(path));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

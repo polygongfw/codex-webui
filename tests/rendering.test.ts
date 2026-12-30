@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { agentMessageText, isImageReference, itemImageReferences, localDownloadUrl, localImageUrl, parseFileReference, renderAssistantMarkdown, renderItemImages } from "../public/rendering.js";
-import { highlightCodeLines, splitStableMarkdownPrefix } from "../public/rendering-core.js";
+import { highlightCodeLines, parseCodexThreadLink, splitStableMarkdownPrefix, splitUserMessageLinks } from "../public/rendering-core.js";
 
 describe("assistant Markdown and LaTeX rendering", () => {
   test("renders headings, lists and fenced code blocks", () => {
@@ -185,5 +185,19 @@ describe("assistant Markdown and LaTeX rendering", () => {
       { source: "/tmp/second.webp", title: "second.webp" },
     ]);
     expect(renderItemImages({ type: "imageGeneration", src: "https://example.com/generated" })).toContain('data-image-src="https://example.com/generated"');
+  });
+
+  test("converts safe codex://threads links to in-app thread links and blocks arbitrary codex:// schemes", () => {
+    const id = "01a277d4-eadb-7c82-8f0b-876cb31509ff";
+    const html = renderAssistantMarkdown(`See [this chat](codex://threads/${id}) and [other](codex://shell/exec)`);
+    expect(html).toContain(`class="codex-thread-link" href="#codex-thread" data-codex-thread="${id}"`);
+    expect(html).not.toContain(`href="codex://`);
+    expect(parseCodexThreadLink(`codex://threads/${id}`)).toBe(id);
+    expect(parseCodexThreadLink("codex://shell/exec")).toBeNull();
+    expect(splitUserMessageLinks(`Check [prev](codex://threads/${id}) now`)).toEqual([
+      { type: "text", value: "Check " },
+      { type: "thread", label: "prev", threadId: id },
+      { type: "text", value: " now" },
+    ]);
   });
 });

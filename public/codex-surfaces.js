@@ -231,7 +231,7 @@ export function summarizeActivity(item) {
   const active = status === "inProgress" || status === "running" || status === "pendingInit";
   const failed = ["failed", "declined", "errored", "interrupted", "cancelled", "canceled"].includes(status);
   if (item.type === "imageView") {
-    const paths = item.imagePaths || [];
+    const paths = item.imagePaths?.length ? item.imagePaths : (item.path ? [item.path] : []);
     const count = paths.length;
     return {
       label: active ? "Viewing images" : failed ? "Image view failed" : count === 1 ? "Viewed image" : "Viewed images",
@@ -308,6 +308,17 @@ export function summarizeActivity(item) {
     tone: failed ? "error" : active ? "active" : "success",
   };
   if (item.type === "reasoning") return { label: active ? "Thinking" : "Thought", detail: "", animation: "local-context", active, tone: failed ? "error" : active ? "active" : "success" };
+  if (item.type === "mcpToolCall") {
+    const detail = [item.server, item.tool].filter(Boolean).join(" · ") || item.type;
+    return {
+      label: active ? "Calling tool" : failed ? "Tool failed" : "Called tool",
+      detail,
+      category: "tool",
+      animation: "local-context",
+      active,
+      tone: failed ? "error" : active ? "active" : "success",
+    };
+  }
   return { label: active ? "Working" : failed ? "Tool failed" : "Completed", detail: item.tool || item.type || "", animation: "local-context", active, tone: failed ? "error" : active ? "active" : "success" };
 }
 

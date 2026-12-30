@@ -73,6 +73,35 @@ const TEXT_PREVIEW_EXTENSION = /(?:\.(?:md|markdown|txt|log(?:\.\d+)?|csv|tsv|js
 const MARKDOWN_EXTENSION = /\.(?:md|markdown)$/i;
 const IMAGE_EXTENSION = /\.(?:avif|bmp|gif|jpe?g|png|webp)(?:$|[?#])/i;
 const SAFE_DATA_IMAGE = /^data:image\/(?:avif|bmp|gif|jpeg|png|webp);base64,[a-z0-9+/=\s]+$/i;
+const CODEX_THREAD_LINK_RE = /^codex:\/\/threads\/([A-Za-z0-9][A-Za-z0-9_-]{7,63})(?:[/?#].*)?$/i;
+
+export function parseCodexThreadLink(href = "") {
+  const match = decodeAttribute(href).trim().match(CODEX_THREAD_LINK_RE);
+  return match ? match[1] : null;
+}
+
+export function splitUserMessageLinks(text = "") {
+  const source = String(text || "");
+  const parts = [];
+  const pattern = /\[([^\]\r\n]+)\]\((codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^)\s]*)?)\)|(codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63})/gi;
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(source))) {
+    if (match.index > last) parts.push({ type: "text", value: source.slice(last, match.index) });
+    if (match[1] && match[2]) {
+      const threadId = parseCodexThreadLink(match[2]);
+      if (threadId) parts.push({ type: "thread", label: match[1], threadId });
+      else parts.push({ type: "text", value: match[0] });
+    } else if (match[3]) {
+      const threadId = parseCodexThreadLink(match[3]);
+      if (threadId) parts.push({ type: "thread", label: match[3], threadId });
+      else parts.push({ type: "text", value: match[0] });
+    }
+    last = pattern.lastIndex;
+  }
+  if (last < source.length) parts.push({ type: "text", value: source.slice(last) });
+  return parts;
+}
 
 export function parseFileReference(href = "", { alreadyDecoded = false } = {}) {
   const value = alreadyDecoded ? String(href || "") : decodeAttribute(href);
@@ -177,6 +206,10 @@ function renderLinks(html, cwd) {
     const attrs = parseTagAttributes(rawAttrs);
     const href = attrs.href || "";
     if (!href) return match;
+    const threadId = parseCodexThreadLink(href);
+    if (threadId) {
+      return `<a class="codex-thread-link" href="#codex-thread" data-codex-thread="${escapeHtml(threadId)}">${label}</a>`;
+    }
     const reference = parseFileReference(href, { alreadyDecoded: true });
     if (reference) return renderFileReference(reference, label, cwd);
     if (/^https?:\/\//i.test(href)) {
@@ -207,7 +240,7 @@ function renderFileReference(reference, label, cwd) {
 
 function protectLocalProtocolLinks(html) {
   const references = [];
-  const protectedHtml = html.replace(/\bhref=("|')((?:file|sandbox):[^"']+)\1/gi, (_, quote, href) => {
+  const protectedHtml = html.replace(/\bhref=("|')((?:file|sandbox):[^"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^"']*)?)\1/gi, (_, quote, href) => {
     const index = references.push(href) - 1;
     return `href=${quote}#codex-local-reference-${index}${quote}`;
   });

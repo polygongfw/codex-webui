@@ -358,6 +358,41 @@ __STYLES__
     </div>
   </div>
 </dialog>
+<dialog class="info-dialog" id="infoDialog" closedby="any" aria-labelledby="infoDialogTitle">
+  <div class="info-dialog-card">
+    <header class="info-dialog-head">
+      <h1 id="infoDialogTitle">Status</h1>
+      <div class="info-dialog-head-actions">
+        <button class="icon-button small" id="infoDialogRefresh" type="button" title="Refresh" aria-label="Refresh" hidden><span class="icon-slot" data-icon="refreshCw"></span></button>
+        <form method="dialog"><button class="icon-button small" type="submit" title="Close" aria-label="Close" autofocus><span class="icon-slot" data-icon="x"></span></button></form>
+      </div>
+    </header>
+    <div class="info-dialog-body" id="infoDialogBody"></div>
+  </div>
+</dialog>
+<dialog class="rename-dialog" id="renameDialog" closedby="any" aria-labelledby="renameDialogTitle">
+  <form method="dialog" class="rename-dialog-card" id="renameDialogForm">
+    <h1 id="renameDialogTitle">Rename chat</h1>
+    <label class="sr-only" for="renameChatInput">Chat title</label>
+    <input id="renameChatInput" type="text" maxlength="140" autocomplete="off" enterkeyhint="done" autofocus>
+    <div class="rename-dialog-actions">
+      <button type="submit" value="cancel" class="folder-cancel">Cancel</button>
+      <button type="submit" value="save" class="folder-confirm" id="renameChatSave">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog class="action-sheet-dialog" id="threadActionSheet" closedby="any" aria-labelledby="threadActionSheetTitle">
+  <div class="action-sheet-card">
+    <div class="action-sheet-handle" aria-hidden="true"></div>
+    <h1 id="threadActionSheetTitle" class="action-sheet-title" data-i18n-ignore></h1>
+    <div class="action-sheet-list">
+      <button type="button" class="action-sheet-row" id="threadActionPin"><span class="icon-slot" data-icon="pin"></span><span id="threadActionPinLabel">Pin chat</span></button>
+      <button type="button" class="action-sheet-row" id="threadActionRename"><span class="icon-slot" data-icon="pencil"></span><span>Rename</span></button>
+      <button type="button" class="action-sheet-row is-danger" id="threadActionDelete"><span class="icon-slot" data-icon="trash"></span><span>Delete thread</span></button>
+    </div>
+    <form method="dialog" class="action-sheet-cancel-form"><button type="submit" value="cancel" class="action-sheet-cancel" autofocus>Cancel</button></form>
+  </div>
+</dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

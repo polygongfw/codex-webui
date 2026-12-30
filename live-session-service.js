@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 
 const MAX_READ_CHUNK_BYTES = 2 * 1024 * 1024;
@@ -322,8 +323,37 @@ export function parseRollout(text) {
   return state;
 }
 
+function initEntry(ino) {
+  return { offset: 0, ino, size: 0, mtimeMs: 0, remainder: "", decoder: new StringDecoder("utf8"), state: newState(), cachedSnapshot: null, cachedUsage: null };
+}
+
+function finalizeEntryCaches(entry, changed) {
+  if (changed || !entry.cachedSnapshot) {
+    entry.cachedSnapshot = {
+      active: entry.state.active,
+      lastEventAt: entry.state.lastEventAt,
+      turn: entry.state.active && entry.state.turn ? structuredClone(entry.state.turn) : null,
+    };
+  }
+  if (changed || !entry.cachedUsage) {
+    entry.cachedUsage = {
+      tokenUsage: entry.state.tokenUsage ? structuredClone(entry.state.tokenUsage) : null,
+      turnUsage: Object.fromEntries(entry.state.turnUsage),
+    };
+  }
+}
+
 export class LiveSessionStore {
   #entries = new Map();
+  #pendingAsync = new Map();
+
+  #touchEntry(path, entry) {
+    this.#entries.delete(path);
+    this.#entries.set(path, entry);
+    while (this.#entries.size > MAX_CACHED_SESSIONS) {
+      this.#entries.delete(this.#entries.keys().next().value);
+    }
+  }
 
   #sync(path) {
     let entry = this.#entries.get(path);
@@ -334,7 +364,7 @@ export class LiveSessionStore {
       const ino = st.ino;
       const mtimeMs = st.mtimeMs;
       if (!entry || size < entry.offset || (entry.ino && ino && entry.ino !== ino)) {
-        entry = { offset: 0, ino, size: 0, mtimeMs: 0, remainder: "", decoder: new StringDecoder("utf8"), state: newState(), cachedSnapshot: null, cachedUsage: null };
+        entry = initEntry(ino);
       }
       let changed = false;
       if (size > entry.offset) {
@@ -362,26 +392,94 @@ export class LiveSessionStore {
       entry.ino = ino;
       entry.size = size;
       entry.mtimeMs = mtimeMs;
-      if (changed || !entry.cachedSnapshot) {
-        entry.cachedSnapshot = {
-          active: entry.state.active,
-          lastEventAt: entry.state.lastEventAt,
-          turn: entry.state.active && entry.state.turn ? structuredClone(entry.state.turn) : null,
-        };
-      }
-      if (changed || !entry.cachedUsage) {
-        entry.cachedUsage = {
-          tokenUsage: entry.state.tokenUsage ? structuredClone(entry.state.tokenUsage) : null,
-          turnUsage: Object.fromEntries(entry.state.turnUsage),
-        };
-      }
-      this.#entries.delete(path);
-      this.#entries.set(path, entry);
-      while (this.#entries.size > MAX_CACHED_SESSIONS) {
-        this.#entries.delete(this.#entries.keys().next().value);
-      }
+      finalizeEntryCaches(entry, changed);
+      this.#touchEntry(path, entry);
       return entry;
     } finally { closeSync(fd); }
+  }
+
+  async #syncAsync(path) {
+    const existingPending = this.#pendingAsync.get(path);
+    if (existingPending) return existingPending;
+    const task = (async () => {
+      const fh = await open(path, "r");
+      try {
+        const st = await fh.stat();
+        const size = st.size;
+        const ino = st.ino;
+        const mtimeMs = st.mtimeMs;
+        let entry = this.#entries.get(path);
+        if (entry && size === entry.offset && (!entry.ino || !ino || entry.ino === ino) && entry.cachedUsage) {
+          this.#touchEntry(path, entry);
+          return entry;
+        }
+        // Build incrementally on a local working state when starting from scratch or after truncation/inode swap;
+        // yield between chunks so large rollouts do not block the event loop.
+        const startOffset = (entry && size >= entry.offset && (!entry.ino || !ino || entry.ino === ino)) ? entry.offset : 0;
+        const decoder = startOffset === 0 ? new StringDecoder("utf8") : entry.decoder;
+        let remainder = startOffset === 0 ? "" : entry.remainder;
+        const workingState = startOffset === 0 ? newState() : null;
+        let offset = startOffset;
+        let changed = false;
+        const pendingLines = [];
+        if (size > offset) {
+          changed = true;
+          const buf = Buffer.alloc(Math.min(MAX_READ_CHUNK_BYTES, size - offset));
+          while (offset < size) {
+            const want = Math.min(buf.length, size - offset);
+            const { bytesRead } = await fh.read(buf, 0, want, offset);
+            if (bytesRead <= 0) break;
+            offset += bytesRead;
+            const text = decoder.write(buf.subarray(0, bytesRead));
+            const lines = (remainder + text).split("\n");
+            remainder = lines.pop() || "";
+            if (workingState) {
+              for (const line of lines) {
+                if (!line.trim()) continue;
+                try { applyRolloutEvent(workingState, JSON.parse(line)); }
+                catch { /* Ignore malformed historical records. */ }
+              }
+            } else {
+              for (const line of lines) if (line.trim()) pendingLines.push(line);
+            }
+            if (offset < size) await new Promise((resolve) => setImmediate(resolve));
+          }
+        }
+        // Re-check if a concurrent sync read already advanced this path.
+        const latest = this.#entries.get(path);
+        if (workingState) {
+          if (latest && latest.ino === ino && latest.offset >= offset && latest.cachedUsage) {
+            return latest;
+          }
+          entry = { offset, ino, size, mtimeMs, remainder, decoder, state: workingState, cachedSnapshot: null, cachedUsage: null };
+          finalizeEntryCaches(entry, true);
+          this.#touchEntry(path, entry);
+          return entry;
+        }
+        if (!latest || latest.ino !== ino || latest.offset !== startOffset) {
+          return this.#sync(path);
+        }
+        latest.offset = offset;
+        latest.remainder = remainder;
+        latest.size = size;
+        latest.mtimeMs = mtimeMs;
+        for (const line of pendingLines) {
+          try { applyRolloutEvent(latest.state, JSON.parse(line)); }
+          catch { /* Ignore malformed historical records. */ }
+        }
+        finalizeEntryCaches(latest, changed);
+        this.#touchEntry(path, latest);
+        return latest;
+      } finally {
+        await fh.close();
+      }
+    })();
+    this.#pendingAsync.set(path, task);
+    try {
+      return await task;
+    } finally {
+      if (this.#pendingAsync.get(path) === task) this.#pendingAsync.delete(path);
+    }
   }
 
   read(path) {
@@ -392,5 +490,12 @@ export class LiveSessionStore {
     return this.#sync(path).cachedUsage;
   }
 
-  clear() { this.#entries.clear(); }
+  async readUsageAsync(path) {
+    return (await this.#syncAsync(path)).cachedUsage;
+  }
+
+  clear() {
+    this.#entries.clear();
+    this.#pendingAsync.clear();
+  }
 }

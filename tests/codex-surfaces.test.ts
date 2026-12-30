@@ -128,6 +128,9 @@ describe("Codex execution state", () => {
     expect(summarizeActivity({ type: "fileChange", status: "completed", changes: [{ path: "a.ts" }] })).toMatchObject({ label: "Edited a file", active: false, animation: "edit-files" });
     expect(summarizeActivity({ type: "webSearch", status: "failed", query: "Codex" })).toMatchObject({ label: "Search failed", active: false, tone: "error" });
     expect(summarizeActivity({ type: "imageView", status: "completed", imagePaths: ["/tmp/result.png"] })).toMatchObject({ label: "Viewed image", detail: "/tmp/result.png", category: "image", active: false });
+    expect(summarizeActivity({ type: "imageView", status: "completed", path: "/tmp/single.png" })).toMatchObject({ label: "Viewed image", detail: "/tmp/single.png", category: "image", active: false });
+    expect(summarizeActivity({ type: "mcpToolCall", status: "completed", server: "docs", tool: "search" })).toMatchObject({ label: "Called tool", detail: "docs · search", category: "tool", active: false, tone: "success" });
+    expect(summarizeActivity({ type: "mcpToolCall", status: "failed", server: "docs", tool: "search", error: { message: "boom" } })).toMatchObject({ label: "Tool failed", detail: "docs · search", category: "tool", active: false, tone: "error" });
   });
 
   test("uses native exploration verbs for file commands", () => {
