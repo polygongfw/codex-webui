@@ -776,12 +776,30 @@ details[open]>summary .files-tree-chevron{transform:rotate(90deg)}
 .thread-item .thread-working-spinner{position:absolute;left:12px;width:12px;height:12px}
 .thread-working-spinner[hidden]{display:none}
 .thread-pin,.thread-delete{display:flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--app-text-secondary);opacity:0;cursor:pointer}
+.thread-pin[hidden],.mobile-device .thread-item.pinned .thread-pin[hidden],.mobile-device .sidebar-recent-item.pinned .thread-pin[hidden]{display:none}
 .thread-item:hover .thread-pin,.thread-item:focus-within .thread-pin,.thread-item.pinned .thread-pin,.thread-item:hover .thread-delete,.thread-item:focus-within .thread-delete{opacity:1}
 .thread-pin.active{color:var(--app-link)}
 .thread-pin:hover,.thread-pin:focus-visible{background:var(--app-hover);color:var(--app-text)}
 .thread-delete:hover,.thread-delete:focus-visible{background:var(--app-hover);color:var(--danger)}
 .thread-pin .icon-slot,.thread-pin svg,.thread-delete .icon-slot,.thread-delete svg{width:14px;height:14px}
-.sidebar-pinned-group{padding-bottom:6px;margin-bottom:4px;border-bottom:1px solid var(--app-border)}
+.sidebar-pinned-group,.sidebar-recent-group{padding-bottom:6px;margin-bottom:4px;border-bottom:1px solid var(--app-border)}
+.sidebar-section-row{width:100%;height:30px;min-height:30px;display:flex;align-items:center;gap:8px;padding:0 8px;border:0;border-radius:10px;background:transparent;color:var(--app-text-secondary);font-size:13px;font-weight:500;text-align:left}
+.sidebar-section-row:hover{background:var(--app-hover);color:var(--app-text)}
+.sidebar-section-row>.icon-slot:first-child,.sidebar-section-row>.icon-slot:first-child svg{width:16px;height:16px;min-width:16px;flex:0 0 16px;color:var(--app-text-tertiary)}
+.sidebar-section-row>.sidebar-project-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sidebar-section-row:hover .sidebar-project-chevron,.sidebar-section-row:focus-visible .sidebar-project-chevron,.sidebar-section-row[aria-expanded=false] .sidebar-project-chevron{opacity:.65}
+.sidebar-section-row[aria-expanded="true"] .sidebar-project-chevron{transform:rotate(90deg)}
+.sidebar-recent-item{position:relative;width:100%;min-height:30px;height:30px;display:flex;align-items:center;gap:8px;padding:0 8px 0 32px;margin:0;border-radius:10px;text-align:left;color:var(--app-text-secondary);flex:0 0 auto}
+.sidebar-recent-item+.sidebar-recent-item{margin-top:1px}
+.sidebar-recent-item:hover{background:var(--app-hover);color:var(--app-text)}
+.sidebar-recent-item.active{background:var(--app-selection);color:var(--app-text)}
+.sidebar-recent-item .thread-working-spinner{position:absolute;left:12px;width:12px;height:12px}
+.sidebar-recent-item:hover .thread-pin,.sidebar-recent-item:focus-within .thread-pin,.sidebar-recent-item.pinned .thread-pin,.sidebar-recent-item:hover .thread-delete,.sidebar-recent-item:focus-within .thread-delete{opacity:1}
+.sidebar-recent-item:hover .thread-more,.sidebar-recent-item:focus-within .thread-more{display:inline-flex}
+.sidebar-recent-item.needs-approval::before{content:"";position:absolute;left:14px;width:7px;height:7px;border-radius:50%;background:var(--warning)}
+.sidebar-recent-item.is-unread:not(.needs-approval)::before{content:"";position:absolute;left:14px;width:6px;height:6px;border-radius:50%;background:var(--app-link)}
+.sidebar-recent-item.is-unread .thread-name{font-weight:600;color:var(--app-text)}
+.sidebar-recent-item:hover .thread-meta time,.sidebar-recent-item:focus-within .thread-meta time{display:none}
 .sidebar-pinned-heading{display:flex;align-items:center;gap:6px;height:26px;padding:0 10px;color:var(--app-text-tertiary);font-size:11px;font-weight:560}
 .sidebar-pinned-heading .icon-slot,.sidebar-pinned-heading svg{width:12px;height:12px;min-width:12px}
 .thread-name{font-size:14px;line-height:20px}
@@ -1098,6 +1116,7 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 .action-sheet-title{margin:0;padding:2px 8px 6px;font:600 14px/1.35 var(--ui);color:var(--app-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid color-mix(in srgb,var(--app-border) 70%,transparent)}
 .action-sheet-list{display:flex;flex-direction:column;gap:2px}
 .action-sheet-row{width:100%;min-height:40px;display:flex;align-items:center;gap:10px;padding:0 10px;border:0;border-radius:10px;background:transparent;color:var(--app-text);font:500 14px/1.3 var(--ui);text-align:left}
+.action-sheet-row[hidden]{display:none}
 .action-sheet-row .icon-slot,.action-sheet-row svg{width:16px;height:16px;flex:0 0 16px}
 .action-sheet-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .action-sheet-kbd{display:none;flex:0 0 auto;min-width:20px;padding:1px 5px;border-radius:5px;color:var(--app-text-tertiary);font:500 11px/1.3 var(--mono);text-align:center}
@@ -1277,7 +1296,7 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 .load-older:disabled{opacity:.6;cursor:progress}
 
 .mobile-device,:is(.mobile-device) button,:is(.mobile-device) a,:is(.mobile-device) input,:is(.mobile-device) textarea,:is(.mobile-device) select{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
-.mobile-device :is(button,summary,.sidebar-project-row,.thread-item,.activity-summary,.settings-nav-group h2,.model-menu-title){-webkit-user-select:none;user-select:none}
+.mobile-device :is(button,summary,.sidebar-project-row,.sidebar-section-row,.thread-item,.sidebar-recent-item,.activity-summary,.settings-nav-group h2,.model-menu-title){-webkit-user-select:none;user-select:none}
 .mobile-device{--topbar-h:calc(46px + env(safe-area-inset-top))}
 .mobile-device .app-shell{height:var(--app-vh,100dvh);grid-template-rows:var(--topbar-h) minmax(0,1fr) var(--bottom-panel-h)}
 .mobile-device .topbar{height:var(--topbar-h);padding-top:env(safe-area-inset-top);padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right);grid-template-columns:auto minmax(0,1fr) auto;background:var(--app-main)}
@@ -1292,14 +1311,14 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 :is(.mobile-device,.narrow-sidebar) .sidebar.dragging,:is(.mobile-device,.narrow-sidebar) .sidebar-backdrop.dragging{transition:none!important}
 .mobile-device .sidebar-search-panel{position:fixed;z-index:45;top:calc(var(--topbar-h) + 8px);left:max(8px,env(safe-area-inset-left));width:max(180px,calc(min(275px,85vw) - max(8px,env(safe-area-inset-left)) - 8px));height:44px}
 .mobile-device .app-shell.search-open .sidebar-top{padding-top:58px}
-.mobile-device .sidebar-row,.mobile-device .sidebar-project-row{min-height:42px;height:auto;padding-block:8px;font-size:14px}
-.mobile-device .thread-item{min-height:42px;height:auto;padding:8px 8px 8px 28px;gap:6px;-webkit-touch-callout:none}
-.mobile-device .thread-item .thread-working-spinner{left:10px}
+.mobile-device .sidebar-row,.mobile-device .sidebar-project-row,.mobile-device .sidebar-section-row{min-height:42px;height:auto;padding-block:8px;font-size:14px}
+.mobile-device .thread-item,.mobile-device .sidebar-recent-item{min-height:42px;height:auto;padding:8px 8px 8px 28px;gap:6px;-webkit-touch-callout:none}
+.mobile-device .thread-item .thread-working-spinner,.mobile-device .sidebar-recent-item .thread-working-spinner{left:10px}
 .mobile-device .thread-meta{display:flex;font-size:11px;color:var(--app-text-tertiary);font-variant-numeric:tabular-nums}
 .mobile-device .sidebar-project-chevron{opacity:.58}
 .mobile-device .thread-pin,.mobile-device .thread-delete{display:none;width:32px;height:32px;flex:0 0 32px;opacity:.72}
 .mobile-device .thread-more{display:inline-flex;width:32px;height:32px;flex:0 0 32px;opacity:.72}
-.mobile-device .thread-item.pinned .thread-pin{display:flex;opacity:.72}
+.mobile-device .thread-item.pinned .thread-pin,.mobile-device .sidebar-recent-item.pinned .thread-pin{display:flex;opacity:.72}
 .mobile-device .action-sheet-dialog[open]{margin:auto 0 0;width:100%;max-width:100%;border-radius:20px 20px 0 0;border-bottom:0;border-left:0;border-right:0}
 .mobile-device .action-sheet-handle{display:block}
 .mobile-device .user-message-images{max-width:88%}
@@ -1392,16 +1411,16 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 
 /* Touch press feedback & no sticky hover backgrounds */
 @media(hover:none),(pointer:coarse){
-  .icon-button:hover,.sidebar-row:hover,.sidebar-project-row:hover,.thread-item:hover,.account-button:hover,.account-menu-row:hover,.composer-circle-button:hover,.composer-text-button:hover,.model-trigger:hover,.model-effort-row:hover,.model-submenu-button:hover,.model-option:hover,.model-menu-refresh:hover,.model-menu-back:hover,.model-menu-inline-btn:hover,.permission-option:hover,.load-older:hover,.thread-lock-dismiss:hover,.approval-actions button:hover:not(:disabled),.approval-menu button:hover,.approval-review-link:hover,.sidebar-toolbar-button:hover,.sidebar-help-button:hover,.sidebar-search-close:hover,.side-panel-tab:hover,.side-panel-launcher-action:hover,.review-file-head:hover,.files-tree-row:hover,.side-task-card:hover,.settings-nav-scroll button:hover,.folder-item:hover,.code-copy-button:hover{background:transparent}
+  .icon-button:hover,.sidebar-row:hover,.sidebar-project-row:hover,.sidebar-section-row:hover,.thread-item:hover,.sidebar-recent-item:hover,.account-button:hover,.account-menu-row:hover,.composer-circle-button:hover,.composer-text-button:hover,.model-trigger:hover,.model-effort-row:hover,.model-submenu-button:hover,.model-option:hover,.model-menu-refresh:hover,.model-menu-back:hover,.model-menu-inline-btn:hover,.permission-option:hover,.load-older:hover,.thread-lock-dismiss:hover,.approval-actions button:hover:not(:disabled),.approval-menu button:hover,.approval-review-link:hover,.sidebar-toolbar-button:hover,.sidebar-help-button:hover,.sidebar-search-close:hover,.side-panel-tab:hover,.side-panel-launcher-action:hover,.review-file-head:hover,.files-tree-row:hover,.side-task-card:hover,.settings-nav-scroll button:hover,.folder-item:hover,.code-copy-button:hover{background:transparent}
   .thread-lock-fork:hover:not(:disabled){opacity:1}
-  .thread-item:hover .thread-delete,.thread-item:hover .thread-pin{opacity:0}
-  .thread-item.pinned .thread-pin,.thread-item.active .thread-pin,.thread-item.active .thread-delete,.thread-item:focus-within .thread-pin,.thread-item:focus-within .thread-delete{opacity:.68}
+  .thread-item:hover .thread-delete,.thread-item:hover .thread-pin,.sidebar-recent-item:hover .thread-delete,.sidebar-recent-item:hover .thread-pin{opacity:0}
+  .thread-item.pinned .thread-pin,.thread-item.active .thread-pin,.thread-item.active .thread-delete,.thread-item:focus-within .thread-pin,.thread-item:focus-within .thread-delete,.sidebar-recent-item.pinned .thread-pin,.sidebar-recent-item.active .thread-pin,.sidebar-recent-item.active .thread-delete,.sidebar-recent-item:focus-within .thread-pin,.sidebar-recent-item:focus-within .thread-delete{opacity:.68}
   .context-usage:hover::after{opacity:0;pointer-events:none}
   .context-usage:focus-visible::after{opacity:1}
-  .thread-item.active:hover{background:var(--app-selection)}
+  .thread-item.active:hover,.sidebar-recent-item.active:hover{background:var(--app-selection)}
   .composer-text-button[aria-expanded=true]:hover,.top-actions .icon-button[aria-pressed=true]:hover{background:var(--app-hover)}
   .approval-control.active:hover{background:color-mix(in srgb,var(--app-link) 11%,transparent)}
-  .icon-button:active,.sidebar-row:active,.sidebar-project-row:active,.thread-item:active,.account-menu-row:active,.composer-circle-button:active,.composer-text-button:active,.model-effort-row:active,.model-submenu-button:active,.model-option:active,.permission-option:active,.load-older:active,.thread-lock-dismiss:active,.side-panel-launcher-action:active,.review-file-head:active,.files-tree-row:active,.side-task-card:active,.settings-nav-scroll button:active,.folder-item:active{background:var(--app-hover)}
+  .icon-button:active,.sidebar-row:active,.sidebar-project-row:active,.sidebar-section-row:active,.thread-item:active,.sidebar-recent-item:active,.account-menu-row:active,.composer-circle-button:active,.composer-text-button:active,.model-effort-row:active,.model-submenu-button:active,.model-option:active,.permission-option:active,.load-older:active,.thread-lock-dismiss:active,.side-panel-launcher-action:active,.review-file-head:active,.files-tree-row:active,.side-task-card:active,.settings-nav-scroll button:active,.folder-item:active{background:var(--app-hover)}
 }
 @media(max-height:540px){
   .mobile-device .password-gate{padding-top:max(20px,env(safe-area-inset-top))}

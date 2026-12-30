@@ -196,15 +196,94 @@ const SIDEBAR_PROJECT_EXPANSION_KEY='codex-webui-sidebar-project-expansion';
 const pinnedThreadIds=(()=>{try{const v=JSON.parse(lsGet(PINNED_THREADS_STORAGE_KEY,'[]'));return new Set(Array.isArray(v)?v.filter(x=>typeof x==='string'):[])}catch{return new Set()}})();
 const unreadThreadIds=(()=>{try{const v=JSON.parse(lsGet(UNREAD_THREADS_STORAGE_KEY,'[]'));return new Set(Array.isArray(v)?v.filter(x=>typeof x==='string'):[])}catch{return new Set()}})();
 const MAX_UNREAD_THREADS=500;
+const RECENT_THREADS_DEFAULT_LIMIT=5;
+const RECENT_THREADS_MAX_LIMIT=20;
 let showingArchived=false;
+let recentThreadsExpanded=false;
+let pinnedSectionId=null;
+const pinningThreadIds=new Set();
 const customThreadTitles=lsJsonObj(THREAD_TITLES_STORAGE_KEY);
+const isPinnedSection=section=>Boolean(section&&((pinnedSectionId&&section.id===pinnedSectionId)||String(section.name||'').trim().toLowerCase()==='pinned'));
+const isThreadPinned=thread=>Boolean(thread&&(isPinnedSection(thread.section)||pinnedThreadIds.has(thread.id)));
 function savePinnedThreads(){lsSet(PINNED_THREADS_STORAGE_KEY,JSON.stringify([...pinnedThreadIds]))}
 function saveUnreadThreads(){
   while(unreadThreadIds.size>MAX_UNREAD_THREADS)unreadThreadIds.delete(unreadThreadIds.values().next().value);
   lsSet(UNREAD_THREADS_STORAGE_KEY,JSON.stringify([...unreadThreadIds]));
 }
 function saveCustomThreadTitles(){lsSet(THREAD_TITLES_STORAGE_KEY,JSON.stringify(customThreadTitles))}
-function togglePinnedThread(id){if(!id)return;if(pinnedThreadIds.has(id))pinnedThreadIds.delete(id);else pinnedThreadIds.add(id);savePinnedThreads();renderThreads()}
+async function refreshSections(){
+  try{
+    const res=await rpc('threadSection/list',{limit:100});
+    const list=Array.isArray(res?.data)?res.data:[];
+    const found=list.find(sec=>String(sec?.name||'').trim().toLowerCase()==='pinned');
+    if(found?.id)pinnedSectionId=found.id;
+    return list;
+  }catch{return null}
+}
+async function ensurePinnedSection(){
+  if(pinnedSectionId)return {id:pinnedSectionId,name:'Pinned'};
+  const list=await refreshSections();
+  if(pinnedSectionId)return {id:pinnedSectionId,name:'Pinned'};
+  if(list===null)return null;
+  const created=await rpc('threadSection/create',{name:'Pinned'});
+  const sec=created?.section||created;
+  if(sec?.id){pinnedSectionId=sec.id;return sec}
+  return null;
+}
+async function togglePinnedThread(idOrThread){
+  const id=typeof idOrThread==='string'?idOrThread:idOrThread?.id;
+  if(!id||pinningThreadIds.has(id))return;
+  const thread=state.threads.find(item=>item.id===id)||(state.active?.id===id?state.active:null)||(typeof idOrThread==='object'?idOrThread:null);
+  if(showingArchived||thread?.archived)return;
+  const currentlyPinned=thread?isThreadPinned(thread):pinnedThreadIds.has(id);
+  const willPin=!currentlyPinned;
+  const prevSection=thread?.section||null;
+  const hadLocalPin=pinnedThreadIds.has(id);
+  pinningThreadIds.add(id);
+  try{
+    if(willPin){
+      const hadCachedPinnedId=Boolean(pinnedSectionId);
+      let sec=await ensurePinnedSection();
+      if(!sec?.id)throw new Error('Section API unavailable');
+      try{
+        await rpc('thread/section/move',{threadId:id,sectionId:sec.id});
+      }catch(moveErr){
+        if(hadCachedPinnedId&&/section.*(not found|missing|does not exist|unknown)|not found/i.test(String(moveErr?.message||''))){
+          pinnedSectionId=null;
+          sec=await ensurePinnedSection();
+          if(!sec?.id)throw moveErr;
+          await rpc('thread/section/move',{threadId:id,sectionId:sec.id});
+        }else{
+          throw moveErr;
+        }
+      }
+      applyThreadSectionLocal(id,sec);
+      toast(t('Pinned chat'));
+    }else{
+      if(isPinnedSection(prevSection)){
+        await rpc('thread/section/move',{threadId:id,sectionId:null});
+        applyThreadSectionLocal(id,null);
+      }else{
+        if(pinnedThreadIds.delete(id))savePinnedThreads();
+        renderThreads();
+      }
+      toast(t('Unpinned chat'));
+    }
+  }catch(error){
+    if(isUnsupportedParamError(error)||/unavailable|not available|method not found|unknown method/i.test(String(error?.message||''))){
+      if(willPin)pinnedThreadIds.add(id);else pinnedThreadIds.delete(id);
+      savePinnedThreads();
+      renderThreads();
+      toast(t(willPin?'Pinned chat':'Unpinned chat'));
+    }else{
+      if(thread)applyThreadSectionLocal(id,prevSection,{invalidatePoll:false});
+      if(hadLocalPin){pinnedThreadIds.add(id);savePinnedThreads()}
+      if(!error?.silentTransportSwitch)toast(error?.message?`${t('Could not update pin')}: ${error.message}`:t('Could not update pin'),4200);
+    }
+  }finally{
+    pinningThreadIds.delete(id);
+  }
+}
 function clearUnreadThread(id){if(!id||!unreadThreadIds.delete(id))return false;saveUnreadThreads();return true}
 function toggleUnreadThread(id){
   if(!id)return false;
@@ -580,7 +659,8 @@ async function loadInitial(refreshAccount=false){
         throw error;
       }).finally(finishList),
       reloadModels(false),
-      loadPermissionProfiles()
+      loadPermissionProfiles(),
+      refreshSections()
     ]);
   }catch(e){if(!e?.silentTransportSwitch)toast(e.message);}
 }
@@ -1532,17 +1612,19 @@ async function deleteThread(thread){
 }
 function syncThreadWorkingRow(row,status){
   if(!row)return;
-  const waiting=status?.activeFlags?.some(flag=>flag==='waitingOnApproval'||flag==='waitingOnUserInput')||pendingThreadApprovals.has(row.dataset.id);
+  const tid=row.dataset.id||row.dataset.recentId;
+  const hasApproval=Boolean(tid&&pendingThreadApprovals.has(tid));
+  const waiting=status?.activeFlags?.some(flag=>flag==='waitingOnApproval'||flag==='waitingOnUserInput')||hasApproval;
   const working=status?.type==='active'&&!waiting;
   row.querySelector('.thread-working-spinner').hidden=!working;
-  row.classList.toggle('needs-approval',pendingThreadApprovals.has(row.dataset.id));
-  if(pendingThreadApprovals.has(row.dataset.id))row.setAttribute('aria-description',t('Approval required'));
+  row.classList.toggle('needs-approval',hasApproval);
+  if(hasApproval)row.setAttribute('aria-description',t('Approval required'));
   else if(working)row.setAttribute('aria-description',t('Working'));
   else row.removeAttribute('aria-description');
 }
 function syncThreadWorkingRows(threadId,status){
   if(!threadId)return;
-  for(const row of document.querySelectorAll(`.thread-item[data-id="${CSS.escape(threadId)}"]`)){
+  for(const row of document.querySelectorAll(`.thread-item[data-id="${CSS.escape(threadId)}"],.sidebar-recent-item[data-recent-id="${CSS.escape(threadId)}"]`)){
     syncThreadWorkingRow(row,status);
   }
 }
@@ -1568,33 +1650,38 @@ function updateSidebarThreadActivity(method,params){
   syncThreadWorkingRows(threadId,status);
   threadListSignature='';
 }
-function buildThreadRow(thread){
+function buildThreadRow(thread,{variant='project'}={}){
+  const isRecent=variant==='recent';
   const row=document.createElement('div');
-  const pinned=pinnedThreadIds.has(thread.id);
+  const pinned=isThreadPinned(thread);
   const unread=unreadThreadIds.has(thread.id);
-  row.className='thread-item'+(state.active?.id===thread.id?' active':'')+(pinned?' pinned':'')+(unread?' is-unread':'');
-  row.dataset.id=thread.id;
-  row.title=[titleOf(thread),thread.section?.name||'',shortPath(thread.cwd)].filter(Boolean).join(' — ');
+  row.className=(isRecent?'sidebar-recent-item':'thread-item')+(state.active?.id===thread.id?' active':'')+(pinned?' pinned':'')+(unread?' is-unread':'');
+  if(isRecent)row.dataset.recentId=thread.id;
+  else row.dataset.id=thread.id;
+  const customSection=thread.section?.name&&!isPinnedSection(thread.section)?thread.section.name:'';
+  row.title=[titleOf(thread),customSection,shortPath(thread.cwd)].filter(Boolean).join(' — ');
   row.setAttribute('role','button');
   row.tabIndex=0;
   const name=document.createElement('span');
   name.className='thread-name';
   name.textContent=titleOf(thread);
-  const sectionBadge=thread.section?.name?(()=>{const b=document.createElement('span');b.className='thread-section-badge';b.setAttribute('data-i18n-ignore','');b.textContent=thread.section.name;return b})():null;
+  const sectionBadge=customSection?(()=>{const b=document.createElement('span');b.className='thread-section-badge';b.setAttribute('data-i18n-ignore','');b.textContent=customSection;return b})():null;
   const meta=document.createElement('span');
   meta.className='thread-meta';
   const time=document.createElement('time');
   time.textContent=formatAge(thread.recencyAt||thread.updatedAt);
   meta.append(time);
+  const archivedRow=showingArchived||Boolean(thread.archived);
   const pin=document.createElement('button');
   pin.type='button';
   pin.className='thread-pin'+(pinned?' active':'');
+  pin.hidden=archivedRow;
   pin.title=t(pinned?'Unpin chat':'Pin chat');
   pin.setAttribute('aria-label',t(pinned?'Unpin chat “{title}”':'Pin chat “{title}”',{title:titleOf(thread)}));
   pin.setAttribute('aria-pressed',String(pinned));
   pin.innerHTML=fastIcon('pin');
   pin.onkeydown=event=>event.stopPropagation();
-  pin.onclick=event=>{event.stopPropagation();togglePinnedThread(thread.id)};
+  pin.onclick=event=>{event.stopPropagation();if(archivedRow)return;void togglePinnedThread(thread)};
   const more=document.createElement('button');
   more.type='button';
   more.className='thread-more';
@@ -1646,14 +1733,18 @@ function renderThreads(){
   const list=$('#threadList'),q=$('#threadSearch').value.trim().toLowerCase(),groups=new Map;
   const searchHits=q&&threadSearchState.query===q?threadSearchState.matches:null;
   const focused=list.contains(document.activeElement)?document.activeElement:null;
-  const rowId=focused?.closest('.thread-item')?.dataset.id,wasDelete=focused?.classList.contains('thread-delete'),wasPin=focused?.classList.contains('thread-pin'),wasMoreAction=focused?.classList.contains('thread-more');
+  const focusedRow=focused?.closest('.thread-item,.sidebar-recent-item');
+  const rowId=focusedRow?.dataset.id||focusedRow?.dataset.recentId,wasRecentRow=Boolean(focusedRow?.classList.contains('sidebar-recent-item')),wasDelete=focused?.classList.contains('thread-delete'),wasPin=focused?.classList.contains('thread-pin'),wasMoreAction=focused?.classList.contains('thread-more');
   const focusedGroupKey=focused?.closest('.sidebar-project-group')?.dataset.project||null;
+  const focusedSectionKey=focused?.closest('[data-section-group]')?.dataset.sectionGroup||null;
   const groupKey=focused?.closest('.sidebar-project-row')?.parentElement?.dataset.project;
+  const sectionHeadKey=focused?.closest('.sidebar-section-row')?.parentElement?.dataset.sectionGroup;
   const wasMoreBtn=focused?.dataset?.moreAction||null,moreGroupKey=focused?.closest('.sidebar-project-group')?.dataset.project||null;
   list.innerHTML='';
   const pinnedList=[];
-  const appendThreadWithSnippet=(parent,thread,showSnippet=true)=>{
-    parent.append(buildThreadRow(thread));
+  const recentPool=[];
+  const appendThreadWithSnippet=(parent,thread,showSnippet=true,opts={})=>{
+    parent.append(buildThreadRow(thread,opts));
     if(!showSnippet)return;
     const hit=searchHits?.get(thread.id);
     if(hit?.snippet&&!titleOf(thread).toLowerCase().includes(q)){
@@ -1668,22 +1759,72 @@ function renderThreads(){
     const localMatch=!q||titleOf(thread).toLowerCase().includes(q)||thread.cwd?.toLowerCase().includes(q)||thread.sidebarProject?.name?.toLowerCase().includes(q);
     const fullTextMatch=Boolean(q&&searchHits?.has(thread.id));
     if(!localMatch&&!fullTextMatch)continue;
-    if(pinnedThreadIds.has(thread.id))pinnedList.push(thread);
+    if(!showingArchived&&isThreadPinned(thread)){
+      pinnedList.push(thread);
+      continue;
+    }
+    if(!showingArchived&&!q)recentPool.push(thread);
     const key=sidebarProjectKey(thread),group=groups.get(key)||{key,name:thread.sidebarProject?.name,threads:[],recency:0};group.threads.push(thread);group.recency=Math.max(group.recency,Number(thread.recencyAt||thread.updatedAt)||0);groups.set(key,group)
   }
+  const makeCollapsibleSidebarSection=(sectionClass,dataKey,iconName,labelText,count,defaultExpanded)=>{
+    const expKey=`__section:${dataKey}`;
+    const expanded=Boolean(q)||(Object.hasOwn(sidebarProjectExpansion,expKey)?sidebarProjectExpansion[expKey]:defaultExpanded);
+    const sec=document.createElement('section');
+    sec.className=sectionClass;
+    sec.dataset.sectionGroup=dataKey;
+    const head=document.createElement('button');
+    head.type='button';
+    head.className='sidebar-section-row';
+    head.setAttribute('aria-expanded',String(expanded));
+    head.innerHTML=`${fastIcon(iconName)}<span class="sidebar-project-name">${escapeHtml(labelText)}</span><span class="sidebar-project-count" aria-label="${escapeHtml(t('{count} chats',{count}))}">${count}</span>${fastIcon('chevronRight','sidebar-project-chevron')}`;
+    const body=document.createElement('div');
+    body.className='sidebar-project-threads'+(expanded?' expanded':'');
+    body.setAttribute('aria-hidden',String(!expanded));
+    body.inert=!expanded;
+    const inner=document.createElement('div');
+    inner.className='sidebar-project-threads-inner';
+    body.append(inner);
+    head.onclick=()=>{
+      const next=head.getAttribute('aria-expanded')!=='true';
+      sidebarProjectExpansion[expKey]=next;
+      saveSidebarProjectExpansion();
+      head.setAttribute('aria-expanded',String(next));
+      body.setAttribute('aria-hidden',String(!next));
+      body.inert=!next;
+      body.classList.toggle('expanded',next);
+    };
+    sec.append(head,body);
+    return {sec,body,inner};
+  };
   if(pinnedList.length){
-    const pinSection=document.createElement('section');
-    pinSection.className='sidebar-project-group sidebar-pinned-group';
-    pinSection.dataset.project='__pinned__';
-    const pinHead=document.createElement('div');
-    pinHead.className='thread-group sidebar-pinned-heading';
-    pinHead.innerHTML=`${fastIcon('pin')}<span>${escapeHtml(t('Pinned'))}</span>`;
-    pinSection.append(pinHead);
-    const pinWrap=document.createElement('div');
-    pinWrap.className='sidebar-pinned-threads';
-    for(const tItem of pinnedList)appendThreadWithSnippet(pinWrap,tItem,false);
-    pinSection.append(pinWrap);
-    list.append(pinSection);
+    const {sec,body,inner}=makeCollapsibleSidebarSection('sidebar-pinned-group','pinned','pin',t('Pinned'),pinnedList.length,true);
+    body.style.setProperty('--sidebar-thread-count',String(pinnedList.length));
+    for(const tItem of pinnedList)appendThreadWithSnippet(inner,tItem,false);
+    list.append(sec);
+  }
+  if(!showingArchived&&!q&&recentPool.length){
+    recentPool.sort((a,b)=>(Number(b.recencyAt||b.updatedAt)||0)-(Number(a.recencyAt||a.updatedAt)||0));
+    const capped=recentPool.slice(0,RECENT_THREADS_MAX_LIMIT);
+    const showAllRecent=recentThreadsExpanded||capped.length<=RECENT_THREADS_DEFAULT_LIMIT;
+    const visibleRecent=showAllRecent?capped:capped.slice(0,RECENT_THREADS_DEFAULT_LIMIT);
+    const {sec,body,inner}=makeCollapsibleSidebarSection('sidebar-recent-group','recent','clock',t('Recent'),capped.length,true);
+    const hasMoreToggle=capped.length>RECENT_THREADS_DEFAULT_LIMIT;
+    body.style.setProperty('--sidebar-thread-count',String(visibleRecent.length+(hasMoreToggle?1:0)));
+    for(const tItem of visibleRecent)appendThreadWithSnippet(inner,tItem,false,{variant:'recent'});
+    if(hasMoreToggle){
+      const moreRow=document.createElement('div');
+      moreRow.className='sidebar-project-more';
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='sidebar-project-more-btn';
+      btn.dataset.moreAction='recent';
+      btn.setAttribute('aria-expanded',String(recentThreadsExpanded));
+      btn.textContent=recentThreadsExpanded?t('Show less'):t('Show {count} more',{count:capped.length-RECENT_THREADS_DEFAULT_LIMIT});
+      btn.onclick=()=>{recentThreadsExpanded=!recentThreadsExpanded;threadListSignature='';renderThreads()};
+      moreRow.append(btn);
+      inner.append(moreRow);
+    }
+    list.append(sec);
   }
   const currentKey=currentSidebarProjectKey(),ordered=[...groups.values()].sort((a,b)=>(a.key===currentKey?-1:b.key===currentKey?1:b.recency-a.recency));
   for(const group of ordered){
@@ -1792,10 +1933,13 @@ function renderThreads(){
   }
   // List refresh and the navigation paint replace rows. Keep keyboard focus on its logical target.
   const btnSuffix=wasDelete?' .thread-delete':wasPin?' .thread-pin':wasMoreAction?' .thread-more':'';
-  const rowSelector=rowId?`.thread-item[data-id="${CSS.escape(rowId)}"]${btnSuffix}`:'';
-  const restore=rowId?((focusedGroupKey&&list.querySelector(`[data-project="${CSS.escape(focusedGroupKey)}"] ${rowSelector}`))||list.querySelector(rowSelector)||list.querySelector(`.thread-item[data-id="${CSS.escape(rowId)}"]`)):
+  const rowSelector=rowId?(wasRecentRow?`.sidebar-recent-item[data-recent-id="${CSS.escape(rowId)}"]${btnSuffix}`:`.thread-item[data-id="${CSS.escape(rowId)}"]${btnSuffix}`):'';
+  const fallbackRowSelector=rowId?`.thread-item[data-id="${CSS.escape(rowId)}"]${btnSuffix}`:'';
+  const restore=rowId?((focusedSectionKey&&list.querySelector(`[data-section-group="${CSS.escape(focusedSectionKey)}"] ${rowSelector}`))||(focusedGroupKey&&list.querySelector(`[data-project="${CSS.escape(focusedGroupKey)}"] ${rowSelector}`))||list.querySelector(rowSelector)||list.querySelector(fallbackRowSelector)||list.querySelector(`.sidebar-recent-item[data-recent-id="${CSS.escape(rowId)}"]`)||list.querySelector(`.thread-item[data-id="${CSS.escape(rowId)}"]`)):
     wasMoreBtn==='global'?list.querySelector('[data-more-action="global"]'):
+    wasMoreBtn==='recent'?list.querySelector('[data-section-group="recent"] [data-more-action="recent"]'):
     wasMoreBtn&&moreGroupKey?list.querySelector(`[data-project="${CSS.escape(moreGroupKey)}"] [data-more-action="${CSS.escape(wasMoreBtn)}"]`):
+    sectionHeadKey?list.querySelector(`[data-section-group="${CSS.escape(sectionHeadKey)}"] > .sidebar-section-row`):
     groupKey?list.querySelector(`[data-project="${CSS.escape(groupKey)}"] > .sidebar-project-row`):null;
   restore?.focus({preventScroll:true});
 }
@@ -5108,7 +5252,7 @@ function openThreadActionSheet(thread){
   actionSheetThread=thread;
   const dialog=$('#threadActionSheet');
   if(!dialog)return;
-  const pinned=pinnedThreadIds.has(thread.id);
+  const pinned=isThreadPinned(thread);
   const unread=unreadThreadIds.has(thread.id);
   const archived=showingArchived||Boolean(thread.archived);
   $('#threadActionSheetTitle').textContent=titleOf(thread);
@@ -5119,6 +5263,8 @@ function openThreadActionSheet(thread){
   const archiveLabel=$('#threadActionArchiveLabel'),archiveIcon=$('#threadActionArchiveIcon');
   if(archiveLabel)archiveLabel.textContent=t(archived?'Unarchive':'Archive');
   if(archiveIcon)archiveIcon.innerHTML=fastIcon(archived?'archiveRestore':'archive');
+  const pinBtn=$('#threadActionPin');
+  if(pinBtn)pinBtn.hidden=archived;
   const sectionMenuBtn=$('#threadActionSectionMenu');
   if(sectionMenuBtn)sectionMenuBtn.hidden=archived;
   const copyCwd=$('#threadCopyCwd'),copyMd=$('#threadCopyMarkdown');
@@ -5151,7 +5297,15 @@ async function setThreadArchived(thread,archive){
     }
   }
 }
-function applyThreadSectionLocal(threadId,sectionObj){
+function applyThreadSectionLocal(threadId,sectionObj,{invalidatePoll=true}={}){
+  if(invalidatePoll){
+    const wasInFlight=threadListInFlight;
+    threadListState.generation++;
+    threadListState.loadingMore=false;
+    threadListInFlight=false;
+    if(wasInFlight)scheduleThreadListRefresh();
+  }
+  if(invalidatePoll&&pinnedThreadIds.delete(threadId))savePinnedThreads();
   const listed=state.threads.find(item=>item.id===threadId);
   if(listed)listed.section=sectionObj||null;
   if(state.active?.id===threadId)state.active.section=sectionObj||null;
@@ -5186,9 +5340,13 @@ async function loadSectionsIntoSheet(){
   try{
     const res=await rpc('threadSection/list',{limit:100});
     if(!sectionLoadRequestGate.isCurrent(reqId)||actionSheetThread?.id!==th.id)return;
-    const sections=Array.isArray(res?.data)?res.data:[];
+    const rawSections=Array.isArray(res?.data)?res.data:[];
+    const foundPinned=rawSections.find(sec=>String(sec?.name||'').trim().toLowerCase()==='pinned');
+    if(foundPinned?.id)pinnedSectionId=foundPinned.id;
+    const sections=rawSections.filter(sec=>!isPinnedSection(sec));
+    const inCustomSection=Boolean(th.section?.id&&!isPinnedSection(th.section));
     list.replaceChildren();
-    if(th.section?.id){
+    if(inCustomSection){
       const removeRow=document.createElement('button');
       removeRow.type='button';
       removeRow.className='action-sheet-row';
@@ -5196,7 +5354,7 @@ async function loadSectionsIntoSheet(){
       removeRow.onclick=()=>void moveThreadToSection(th,null);
       list.append(removeRow);
     }
-    if(!sections.length&&!th.section?.id){
+    if(!sections.length&&!inCustomSection){
       list.innerHTML=`<div class="action-sheet-empty">${escapeHtml(t('No sections yet'))}</div>`;
       return;
     }
@@ -5323,7 +5481,7 @@ async function forkThreadToNewChat(thread,{lastTurnId='',button=null}={}){
   }
 }
 $('#toggleArchivedChats')?.addEventListener('click',()=>{void toggleArchivedChatsView()});
-$('#threadActionPin')?.addEventListener('click',()=>{const th=actionSheetThread;$('#threadActionSheet')?.close();if(th)togglePinnedThread(th.id)});
+$('#threadActionPin')?.addEventListener('click',()=>{const th=actionSheetThread;$('#threadActionSheet')?.close();if(th)void togglePinnedThread(th)});
 $('#threadActionRename')?.addEventListener('click',()=>{const th=actionSheetThread;$('#threadActionSheet')?.close();if(th)openRenameDialog(th)});
 $('#threadActionCopyMenu')?.addEventListener('click',()=>setActionSheetView('copy'));
 $('#threadActionUnread')?.addEventListener('click',()=>{const th=actionSheetThread;$('#threadActionSheet')?.close();if(th)toggleUnreadThread(th.id)});
@@ -5343,6 +5501,7 @@ $('#threadSectionCreateForm')?.addEventListener('submit',async event=>{
   const th=actionSheetThread,inp=$('#threadSectionNewInput'),btn=$('#threadSectionCreateBtn');
   const name=String(inp?.value||'').replace(/[\u0000-\u001f\u007f]+/g,' ').replace(/\s+/g,' ').trim().slice(0,60);
   if(!th||!name||sectionMoveInFlight)return;
+  if(name.toLowerCase()==='pinned'){toast(t('Use Pin to manage the Pinned section'));return}
   sectionMoveInFlight=true;
   if(btn)btn.disabled=true;
   try{
@@ -5369,7 +5528,8 @@ $('#threadActionSheet')?.addEventListener('keydown',event=>{
   const key=event.key.toLowerCase();
   const map={p:'#threadActionPin',r:'#threadActionRename',u:'#threadActionUnread',w:'#threadActionOpenNewTab',a:'#threadActionArchive'};
   const sel=map[key];
-  if(sel){event.preventDefault();document.querySelector(sel)?.click()}
+  const el=sel?document.querySelector(sel):null;
+  if(el&&!el.hidden){event.preventDefault();el.click()}
 });
 $('#threadActionSheet')?.addEventListener('close',()=>{
   sectionLoadRequestGate.next();
