@@ -56,6 +56,14 @@ __STYLES__
   <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
   <div class="sheet-backdrop" id="sheetBackdrop" aria-hidden="true" hidden></div>
   <aside class="sidebar" id="sidebar">
+    <div class="mobile-sidebar-header" id="mobileSidebarHeader">
+      <button class="mobile-sidebar-brand" id="mobileSidebarCloseBrand" type="button" title="Close" aria-label="Close"><span id="mobileSidebarMark"></span></button>
+      <div class="mobile-sidebar-actions">
+        <button class="icon-button" id="mobileSidebarSearch" type="button" title="Search chats" aria-label="Search chats" aria-expanded="false" aria-controls="sidebarSearchPanel"><span class="icon-slot" data-icon="search"></span></button>
+        <button class="icon-button" id="mobileSidebarSettings" type="button" title="Settings" aria-label="Settings"><span class="icon-slot" data-icon="wrench"></span></button>
+        <button class="icon-button" id="mobileSidebarClose" type="button" title="Close" aria-label="Close"><span class="icon-slot" data-icon="x"></span></button>
+      </div>
+    </div>
     <div class="sidebar-top">
       <button class="sidebar-row new-task" id="newTask" type="button"><span class="icon-slot" data-icon="plus"></span><span>New chat</span><kbd>⌘K</kbd></button>
     </div>

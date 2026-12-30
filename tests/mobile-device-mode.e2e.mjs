@@ -113,7 +113,7 @@ console.log(JSON.stringify({before,after,narrow,afterNewTask,desktopSidebar,desk
 await browser.close();
 if(!before.coarse||!before.mobileClass||before.backdrop||!before.toggle||!before.sidebarHidden||before.sidebarX>=0||before.sidebarWidth!==275||before.mainX!==0||before.scrollWidth>980
  ||Math.abs(after.x)>0.5||after.position!=='fixed'||!after.visible||!after.topElement||after.mainX!==0||after.scrollWidth>980
- ||narrow.scrollWidth>390||narrow.width!==275||narrow.mainX!==0
+ ||narrow.scrollWidth>390||narrow.width!==390||narrow.mainX!==0
  ||afterNewTask.visible||afterNewTask.active!=='prompt'||afterNewTask.scrollWidth>390
  ||desktopSidebar.x!==0||desktopSidebar.width!==275||desktopSidebar.position!=='static'||desktopSidebar.mainX<274||desktopSidebar.scrollWidth>1280
  ||!desktopAfterNewTask.visible
