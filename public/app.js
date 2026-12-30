@@ -2444,10 +2444,20 @@ async function retryTurnPrompt(turnId){
     state.modelDirtyForThread=false;
     toast(t('Retry sent'));
   }catch(error){
-    if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
-    if(originChanged())return;
+    if(originChanged()){if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}return}
     if(bridgeErrorCode(error)===THREAD_ACTIVE_WRITER){
+      if(!payload.images.length&&payload.text.trim()){
+        const qr=await tryQueueLockedThread({threadId:originThreadId,text:payload.text,optimisticId,originChanged,inputItems,clearDraft:false,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+        if(qr.queued)return;
+        if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
+        showThreadLockBanner({threadId:originThreadId,text:payload.text,rawText:payload.text,mentions:[],attachments:[],model:chosenModel,effort:chosenEffort});
+        if(!qr.errorShown&&!error?.silentTransportSwitch)toast(t(threadInputErrorMessage(error)),5200);
+        return;
+      }
+      if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
       showThreadLockBanner({threadId:originThreadId,text:payload.text,rawText:payload.text,mentions:[],attachments:[],model:chosenModel,effort:chosenEffort});
+    }else if(optimisticId){
+      state.items.get(optimisticId)?.remove();state.items.delete(optimisticId);
     }
     if(!error?.silentTransportSwitch)toast(t(threadInputErrorMessage(error)),5200);
   }finally{
@@ -2539,7 +2549,49 @@ function userImageKey(item,cwd=''){
   const refs=itemImageReferences(item).map(img=>img.source).join('\0');
   return refs?`${cwd}\0${refs}`:'';
 }
-function claimOptimisticUser(item,root){if(String(item.id).startsWith('local-'))return null;const text=textFromInput(item.content),imgKey=userImageKey(item,imageCwd(item)),candidates=[...root.querySelectorAll('.user-turn[data-optimistic-user="true"]')];const el=candidates.find(node=>{if((node.dataset.rawText??node.querySelector('.user-message')?.textContent)!==text)return false;if(!text)return(node.dataset.imageKey||'')===imgKey;return true});if(!el)return null;for(const[id,node]of state.items)if(node===el)state.items.delete(id);delete el.dataset.optimisticUser;state.items.set(item.id,el);return el}
+let queuedSyncUntil=0,queuedSyncBaselineTurnId='',localQueuedSeq=0;
+function claimOptimisticUser(item,root){if(String(item.id).startsWith('local-'))return null;const text=textFromInput(item.content),imgKey=userImageKey(item,imageCwd(item)),candidates=[...root.querySelectorAll('.user-turn[data-optimistic-user="true"]')];const el=candidates.find(node=>{if((node.dataset.rawText??node.querySelector('.user-message')?.textContent)!==text)return false;if(!text)return(node.dataset.imageKey||'')===imgKey;return true});if(!el)return null;for(const[id,node]of state.items)if(node===el)state.items.delete(id);delete el.dataset.optimisticUser;delete el.dataset.queued;el.querySelector(':scope > .user-queued-badge')?.remove();state.items.set(item.id,el);return el}
+function markUserBubbleQueued(el){
+  if(!el)return;
+  el.dataset.queued='true';
+  if(!el.querySelector(':scope > .user-queued-badge')){
+    const badge=document.createElement('div');
+    badge.className='user-queued-badge';
+    badge.setAttribute('role','status');
+    badge.textContent=t('Queued via Desktop — waiting for reply…');
+    el.append(badge);
+  }
+}
+async function tryQueueLockedThread({threadId,text,optimisticId=null,originChanged,inputItems=null,clearDraft=true,hasCustomModelChoice=false}){
+  if(!threadId||!text?.trim())return {queued:false,errorShown:false};
+  try{
+    await rpc('host/thread/queue',{threadId,message:text});
+    if(originChanged())return {queued:true,errorShown:false};
+    hideThreadLockBanner();
+    const lastTurn=state.active?.turns?.at(-1);
+    queuedSyncBaselineTurnId=lastTurn?.id||'';
+    queuedSyncUntil=Date.now()+35_000;
+    let bubble=optimisticId?state.items.get(optimisticId):null;
+    if(!bubble){
+      const content=Array.isArray(inputItems)&&inputItems.length?inputItems:[{type:'text',text}];
+      const opt={id:`local-q-${Date.now()}-${++localQueuedSeq}`,type:'userMessage',content};
+      upsertItem(opt,'optimistic');
+      bubble=state.items.get(opt.id);
+    }
+    markUserBubbleQueued(bubble);
+    if(clearDraft)clearComposerDraft(threadId);
+    scrollBottom();
+    scheduleActiveThreadSync(800);
+    toast(t(hasCustomModelChoice?'Queued via Desktop (uses session model)':'Sent via desktop queue — waiting for reply…'),4200);
+    return {queued:true,errorShown:false};
+  }catch(queueErr){
+    const showErr=!originChanged()&&!queueErr?.silentTransportSwitch;
+    if(showErr){
+      toast(queueErr?.message?`${t('Could not queue message')}: ${queueErr.message}`:t('Could not queue message'),4800);
+    }
+    return {queued:false,errorShown:showErr};
+  }
+}
 function placeUserMessage(el,turnId,root,steering){
   const timeline=state.turns.get(turnId);
   const inStream=steering??Boolean(root.querySelector(`.user-turn[data-user-turn-id="${CSS.escape(turnId)}"]`)
@@ -4164,7 +4216,17 @@ async function submitPrompt(event){
         if(originChanged())return;
         let failure=error;
         if(!resumed&&bridgeErrorCode(error)===THREAD_NOT_FOUND){try{await steer(turnId,true);return}catch(resumeError){failure=resumeError}}
-        if(bridgeErrorCode(failure)!==NO_ACTIVE_TURN){restoreInput();if(bridgeErrorCode(failure)===THREAD_ACTIVE_WRITER&&originThreadId)showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});if(!failure?.silentTransportSwitch)toast(t(threadInputErrorMessage(failure)),5200);return}
+        if(bridgeErrorCode(failure)!==NO_ACTIVE_TURN){
+          if(bridgeErrorCode(failure)===THREAD_ACTIVE_WRITER&&originThreadId){
+            const qr=await tryQueueLockedThread({threadId:originThreadId,text,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+            if(qr.queued)return;
+            restoreInput();
+            showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
+            if(!qr.errorShown&&!failure?.silentTransportSwitch)toast(t(threadInputErrorMessage(failure)),5200);
+            return;
+          }
+          restoreInput();if(!failure?.silentTransportSwitch)toast(t(threadInputErrorMessage(failure)),5200);return
+        }
         if(activeTurnId()===turnId)setActiveTurnId('');
         await syncActiveThread();
         if(originChanged())return;
@@ -4172,7 +4234,17 @@ async function submitPrompt(event){
         if(refreshed&&refreshed!==turnId){
           try{await steer(refreshed);return}catch(refreshError){
             if(originChanged())return;
-            if(bridgeErrorCode(refreshError)!==NO_ACTIVE_TURN){restoreInput();if(bridgeErrorCode(refreshError)===THREAD_ACTIVE_WRITER&&originThreadId)showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});if(!refreshError?.silentTransportSwitch)toast(t(threadInputErrorMessage(refreshError)),5200);return}
+            if(bridgeErrorCode(refreshError)!==NO_ACTIVE_TURN){
+              if(bridgeErrorCode(refreshError)===THREAD_ACTIVE_WRITER&&originThreadId){
+                const qr=await tryQueueLockedThread({threadId:originThreadId,text,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+                if(qr.queued)return;
+                restoreInput();
+                showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
+                if(!qr.errorShown&&!refreshError?.silentTransportSwitch)toast(t(threadInputErrorMessage(refreshError)),5200);
+                return;
+              }
+              restoreInput();if(!refreshError?.silentTransportSwitch)toast(t(threadInputErrorMessage(refreshError)),5200);return
+            }
             if(activeTurnId()===refreshed)setActiveTurnId('');
           }
         }
@@ -4214,10 +4286,20 @@ async function submitPrompt(event){
       state.modelDirtyForThread=false;
     }
   }catch(error){
-    if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
-    restoreInput();
     if(bridgeErrorCode(error)===THREAD_ACTIVE_WRITER&&originThreadId&&!originChanged()){
+      const qr=await tryQueueLockedThread({threadId:originThreadId,text,optimisticId,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+      if(qr.queued)return;
+      if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
+      restoreInput();
       showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
+      if(!qr.errorShown){
+        if(error?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
+        else toast(t(threadInputErrorMessage(error)),5200);
+      }
+      return;
+    }else{
+      if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
+      restoreInput();
     }
     if(error?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
     else toast(t(threadInputErrorMessage(error)),5200);
@@ -4429,7 +4511,7 @@ async function refreshThreadList(){
   }
 }
 function refreshThreadsSoon(){scheduleThreadListRefresh(1000)}
-function resetActiveThreadSync(){finishConversationRead();activeThreadSyncGeneration++;clearTimeout(activeThreadSyncTimer);activeThreadSyncTimer=null;activeThreadSyncSignature=''}
+function resetActiveThreadSync(){finishConversationRead();activeThreadSyncGeneration++;clearTimeout(activeThreadSyncTimer);activeThreadSyncTimer=null;activeThreadSyncSignature='';queuedSyncUntil=0;queuedSyncBaselineTurnId=''}
 function scheduleActiveThreadSync(delay=ACTIVE_THREAD_SYNC_IDLE_MS){
   clearTimeout(activeThreadSyncTimer);
   activeThreadSyncTimer=null;
@@ -4467,7 +4549,7 @@ function setActiveTurnId(turnId=''){const button=$('#sendButton');if(!button)ret
 function syncTurnRuntime(turn){const active=turn?.status==='inProgress';if(active)setActiveTurnId(turn.id);else if(activeTurnId()===turn?.id)setActiveTurnId('')}
 function syncTurnSnapshot(turn,threadId=state.active?.id){if(!turn||!threadId||threadId!==state.active?.id)return false;const root=$('#conversation'),nearBottom=nearConversationBottom(root),turns=state.active.turns||[],index=turns.at(-1)?.id===turn.id?turns.length-1:turns.findIndex(existing=>existing.id===turn.id);if(index<0)turns.push(turn);else turns[index]=turn;state.active.turns=turns;root.querySelectorAll('.conversation-loading').forEach(node=>node.remove());renderTurn(turn,root);syncTurnRuntime(turn);if(nearBottom){readingHistory=false;scrollBottom()}return true}
 function syncActiveThread(){if(activeThreadSyncPromise){if(activeThreadSyncPromiseGeneration===activeThreadSyncGeneration)return activeThreadSyncPromise;return activeThreadSyncPromise.then(()=>syncActiveThread())}activeThreadSyncPromiseGeneration=activeThreadSyncGeneration;activeThreadSyncPromise=runActiveThreadSync().finally(()=>{activeThreadSyncPromise=null});return activeThreadSyncPromise}
-async function runActiveThreadSync(){if(!state.active||document.visibilityState==='hidden'){scheduleActiveThreadSync();return}const generation=activeThreadSyncGeneration,threadId=state.active.id;let nextDelay=ACTIVE_THREAD_SYNC_IDLE_MS;try{const turn=await latestThreadTurn(threadId);if(generation!==activeThreadSyncGeneration||threadId!==state.active?.id)return;if(turn){const signature=turnLightSignature(turn);nextDelay=turn.status==='inProgress'?ACTIVE_THREAD_SYNC_ACTIVE_MS:ACTIVE_THREAD_SYNC_IDLE_MS;if(signature!==activeThreadSyncSignature){activeThreadSyncSignature=signature;syncTurnSnapshot(turn,threadId)}}}catch{}finally{if(generation===activeThreadSyncGeneration&&threadId===state.active?.id)scheduleActiveThreadSync(nextDelay)}}
+async function runActiveThreadSync(){if(!state.active||document.visibilityState==='hidden'){scheduleActiveThreadSync();return}const generation=activeThreadSyncGeneration,threadId=state.active.id;const queuePolling=queuedSyncUntil>Date.now();let nextDelay=queuePolling?ACTIVE_THREAD_SYNC_ACTIVE_MS:ACTIVE_THREAD_SYNC_IDLE_MS;try{const turn=await latestThreadTurn(threadId);if(generation!==activeThreadSyncGeneration||threadId!==state.active?.id)return;if(turn){const signature=turnLightSignature(turn);const changed=signature!==activeThreadSyncSignature;if(changed){activeThreadSyncSignature=signature;syncTurnSnapshot(turn,threadId)}const hasPendingQueued=Boolean(document.querySelector('#conversation .user-turn[data-queued="true"]'));const isNewTurnFromQueue=queuePolling&&turn.id!==queuedSyncBaselineTurnId;if(isNewTurnFromQueue&&turn.status!=='inProgress'&&!hasPendingQueued){queuedSyncUntil=0;queuedSyncBaselineTurnId=''}nextDelay=(turn.status==='inProgress'||queuedSyncUntil>Date.now())?ACTIVE_THREAD_SYNC_ACTIVE_MS:ACTIVE_THREAD_SYNC_IDLE_MS}}catch{}finally{if(generation===activeThreadSyncGeneration&&threadId===state.active?.id)scheduleActiveThreadSync(nextDelay)}}
 let viewportSyncRaf=0;
 function isOverlaySidebarMode(){
   const root=document.documentElement;

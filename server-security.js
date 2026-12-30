@@ -27,6 +27,7 @@ const BROWSER_RPC_METHODS = new Set([
   "mcpServerStatus/list",
   "host/thread/live",
   "host/thread/usage",
+  "host/thread/queue",
   "thread/start",
   "turn/start",
   "turn/steer",

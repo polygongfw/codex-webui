@@ -528,6 +528,72 @@ async function readThreadUsage(threadId: unknown) {
   return liveSessions.readUsageAsync(safePath);
 }
 
+const THREAD_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_QUEUE_MESSAGE_CHARS = 12_000;
+const QUEUE_CLI_TIMEOUT_MS = 15_000;
+const QUEUE_CLI_MAX_OUTPUT_BYTES = 16_384;
+
+function queueThreadMessage(threadId: unknown, message: unknown): Promise<{ queued: true; queueId: string | null; threadId: string }> {
+  const cleanId = typeof threadId === "string" ? threadId.trim() : "";
+  if (!THREAD_UUID_RE.test(cleanId)) {
+    return Promise.reject(new Error("Invalid thread id"));
+  }
+  if (typeof message !== "string") {
+    return Promise.reject(new Error("Invalid message"));
+  }
+  const cleanMessage = message.replace(/\u0000/g, "");
+  if (!cleanMessage.trim()) {
+    return Promise.reject(new Error("Message is empty"));
+  }
+  if (cleanMessage.length > MAX_QUEUE_MESSAGE_CHARS) {
+    return Promise.reject(new Error(`Message is too long to queue (max ${MAX_QUEUE_MESSAGE_CHARS} characters)`));
+  }
+  const codexBin = process.env.CODEX_BIN || "codex";
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(codexBin)) {
+    return Promise.reject(new Error("Queueing requires the codex.exe binary"));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (err?: Error, result?: { queued: true; queueId: string | null; threadId: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectPromise(err);
+      else resolvePromise(result!);
+    };
+    const child = spawn(codexBin, ["queue", "--thread", cleanId, `--message=${cleanMessage}`], {
+      cwd: defaultCwd,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(new Error("Timed out queueing message"));
+    }, QUEUE_CLI_TIMEOUT_MS);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (stdout.length < QUEUE_CLI_MAX_OUTPUT_BYTES) stdout += chunk.slice(0, QUEUE_CLI_MAX_OUTPUT_BYTES - stdout.length);
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < QUEUE_CLI_MAX_OUTPUT_BYTES) stderr += chunk.slice(0, QUEUE_CLI_MAX_OUTPUT_BYTES - stderr.length);
+    });
+    child.on("error", (error) => finish(new Error(`Could not run codex queue: ${error.message}`)));
+    child.on("close", (code) => {
+      if (code === 0) {
+        const match = stdout.match(/Queued message\s+([0-9a-f-]{36})/i);
+        finish(undefined, { queued: true, queueId: match ? match[1] : null, threadId: cleanId });
+      } else {
+        const detail = (stderr || stdout).trim().split(/\r?\n/).find(Boolean) || `codex queue exited with code ${code}`;
+        finish(new Error(detail.slice(0, 260)));
+      }
+    });
+  });
+}
+
 const THREAD_SEARCH_MAX_FILES = 200;
 const THREAD_SEARCH_MAX_DIRS = 500;
 const THREAD_SEARCH_MAX_MATCHES = 50;
@@ -855,7 +921,9 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
         ? await readLiveThread(params.threadId)
         : message.method === "host/thread/usage"
           ? await readThreadUsage(params.threadId)
-          : await request(message.method, params);
+          : message.method === "host/thread/queue"
+            ? await queueThreadMessage(params.threadId, params.message)
+            : await request(message.method, params);
       if (result && typeof result === "object") {
         if (message.method === "thread/list" && Array.isArray(result.data)) {
           result.data = await sidebarProjects.group(result.data, resolve(codexSessionsRoot, ".."));
