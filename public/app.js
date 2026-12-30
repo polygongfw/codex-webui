@@ -1,5 +1,5 @@
 import { DEFAULT_PROJECT_THREAD_LIMIT, DEFAULT_TURN_PAGE_SIZE, MAX_THREAD_LIST_PAGES, PROJECT_THREAD_NO_COLLAPSE_LIMIT, PROJECT_THREAD_PAGE_STEP, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, filterAppModels, filterModelsByQuery, getComposerAutocomplete, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState } from './ui-core.js';
-import { agentMessageText, hasKatexEngine, hasMathSyntax, highlightCodeLines, localDownloadUrl, localImageUrl, parseCodexThreadLink, renderAssistantMarkdown, renderFileMarkdown, renderItemImages, setKatexEngine, splitStableMarkdownPrefix, splitUserMessageLinks } from './rendering-core.js';
+import { agentMessageText, hasKatexEngine, hasMathSyntax, highlightCodeLines, itemImageReferences, localDownloadUrl, localImageUrl, parseCodexThreadLink, renderAssistantMarkdown, renderFileMarkdown, renderItemImages, setKatexEngine, splitStableMarkdownPrefix, splitUserMessageLinks } from './rendering-core.js';
 import { codexIcon, codexIconNodes, hydrateCodexIcons } from './codex-icons.js';
 import { codexInterfaceMark } from './codex-brand.js';
 import { createDomI18n, createI18n } from './i18n.js';
@@ -938,7 +938,7 @@ function renderTraceView(){
     ['commands','Commands'],
     ['files','Files'],
     ['tools','Tools'],
-    ['thinking','Reasoning filter'],
+    ['thinking','Thinking'],
   ];
   const bar=document.createElement('div');
   bar.className='trace-filters';
@@ -947,7 +947,7 @@ function renderTraceView(){
     btn.type='button';
     btn.className='trace-filter-btn'+(traceFilter===id?' active':'');
     btn.setAttribute('aria-pressed',String(traceFilter===id));
-    btn.textContent=t(label);
+    btn.textContent=id==='thinking'?(i18n.locale==='zh-CN'?t('Reasoning filter'):'Thinking'):t(label);
     btn.onclick=()=>{traceFilter=id;renderTraceView()};
     bar.append(btn);
   }
@@ -1169,8 +1169,8 @@ function copyConversationAsMarkdown(){
       const text=(node.dataset.rawText??node.querySelector('.user-message')?.textContent??'').trim();
       const images=[...node.querySelectorAll('.user-message-images [data-image-path]')].map(el=>{
         const alt=String(el.dataset.imageTitle||'Image').replace(/[\[\]]/g,'');
-        const p=String(el.dataset.imagePath||'');
-        const target=/[\s()]/.test(p)?`<${p}>`:p;
+        const p=String(el.dataset.imagePath||'').replace(/[\r\n]/g,'');
+        const target=/[\s()<>]/.test(p)?`<${p.replace(/[<>]/g,ch=>encodeURIComponent(ch))}>`:p;
         return `![${alt}](${target})`;
       });
       const stamp=formatMessageTimestamp(node.dataset.tsMs);
@@ -1389,7 +1389,7 @@ function refreshComposerPlaceholder(){const followUpType=state.active?(state.act
 function resolveHomePrefix(value=''){const raw=String(value||'');if(!raw.startsWith('~'))return raw;return state.config.home?state.config.home+raw.slice(1):(state.config.defaultCwd||'.')}
 function setWorkspace(path,{skipProfiles=false,persist=true}={}){const name=pathBasename(path)||path,resolved=resolveHomePrefix(path);workspaceContextRequestGate.next();state.projectless=false;state.workspaceContext={cwd:resolved,project:name,environment:'Local',branch:null};$('#projectPath').textContent=shortPath(path);$('#projectName').textContent=name;if(persist)lsSet('codex-webui-project',path);syncProjectControl();if(!state.active)showEmpty();if(!$('#summaryPanel').hidden)syncSummaryPanel();syncWorkspaceContext(resolved);if(!skipProfiles&&state.connected)loadPermissionProfiles();renderSideFiles()}
 function setProjectless({persist=true}={}){workspaceContextRequestGate.next();state.projectless=true;state.workspaceContext=null;$('#projectPath').textContent='~';$('#projectName').textContent=t('Tasks');if(persist)lsSet('codex-webui-project','~');syncProjectControl();if(!state.active){$('#threadPath').textContent='';showEmpty()}if(!$('#summaryPanel').hidden)syncSummaryPanel();if(state.connected)loadPermissionProfiles();renderSideFiles()}
-function resetReviewState(){state.turnDiffs.clear();state.activeReview=null;$('#reviewTab').hidden=true;if(!$('#reviewPanelContent').hidden)setSidePanelView('launcher','New tab');renderChanges()}
+function resetReviewState(){state.turnDiffs.clear();state.activeReview=null;$('#reviewTab').hidden=true;if(!$('#reviewPanelContent').hidden)setSidePanelView('launcher','New tab');renderChanges();syncReviewControls(null)}
 function clearConversationRuntime(){
   clearTimeout(promptFocusPinTimer);
   promptFocusPinTimer=0;
@@ -2339,7 +2339,11 @@ function renderUserMessageNode(target,rawText){
     }
   }
 }
-function claimOptimisticUser(item,root){if(String(item.id).startsWith('local-'))return null;const text=textFromInput(item.content),imgKey=(Array.isArray(item.content)?item.content:[]).filter(p=>p&&/image/i.test(String(p.type||''))).map(p=>p.path||p.url||'').filter(Boolean).join('\0'),candidates=[...root.querySelectorAll('.user-turn[data-optimistic-user="true"]')];const el=candidates.find(node=>{if((node.dataset.rawText??node.querySelector('.user-message')?.textContent)!==text)return false;if(!text&&imgKey)return(node.dataset.imageKey||'')===imgKey;return true});if(!el)return null;for(const[id,node]of state.items)if(node===el)state.items.delete(id);delete el.dataset.optimisticUser;state.items.set(item.id,el);return el}
+function userImageKey(item,cwd=''){
+  const refs=itemImageReferences(item).map(img=>img.source).join('\0');
+  return refs?`${cwd}\0${refs}`:'';
+}
+function claimOptimisticUser(item,root){if(String(item.id).startsWith('local-'))return null;const text=textFromInput(item.content),imgKey=userImageKey(item,imageCwd(item)),candidates=[...root.querySelectorAll('.user-turn[data-optimistic-user="true"]')];const el=candidates.find(node=>{if((node.dataset.rawText??node.querySelector('.user-message')?.textContent)!==text)return false;if(!text)return(node.dataset.imageKey||'')===imgKey;return true});if(!el)return null;for(const[id,node]of state.items)if(node===el)state.items.delete(id);delete el.dataset.optimisticUser;state.items.set(item.id,el);return el}
 function placeUserMessage(el,turnId,root,steering){
   const timeline=state.turns.get(turnId);
   const inStream=steering??Boolean(root.querySelector(`.user-turn[data-user-turn-id="${CSS.escape(turnId)}"]`)
@@ -2487,8 +2491,9 @@ function upsertItem(item,turnId,root=$('#conversation'),live=true,steering){
     const rawText=textFromInput(item.content);
     el.dataset.rawText=rawText;
     const msgEl=el.querySelector('.user-message');
-    const imagesHtml=renderItemImages(item,{cwd:imageCwd(item),className:'message-image-grid user-message-images'});
-    const imgKey=(Array.isArray(item.content)?item.content:[]).filter(p=>p&&/image/i.test(String(p.type||''))).map(p=>p.path||p.url||'').filter(Boolean).join('\0');
+    const cwd=imageCwd(item);
+    const imagesHtml=renderItemImages(item,{cwd,className:'message-image-grid user-message-images'});
+    const imgKey=userImageKey(item,cwd);
     el.dataset.imageKey=imgKey;
     let imgWrap=el.querySelector(':scope > .user-message-images');
     if(imagesHtml){
@@ -2764,9 +2769,8 @@ function onNotification(method,p){
   if(method==='serverRequest/resolved'){
     const request=state.requestCards.get(p.requestId);
     if(request){
-      state.requestCards.delete(p.requestId);
       request.card.remove();
-      setApprovalWaiting(request.group,request.itemId,false);
+      finishRequestCard(p.requestId,request.group,request.itemId);
     }
     return;
   }
@@ -2918,7 +2922,7 @@ function renderUserInputRequestCard(req){
   const questions=Array.isArray(p.questions)?p.questions:[];
   const syntheticId=p.itemId||`user-input-${++requestControlSeq}`;
   const group=ensureActivity(p.turnId||'user-input',$('#conversation'),syntheticId);
-  if(!p.itemId&&!group.querySelector('.activity-item'))group.dataset.syntheticRequestGroup='true';
+  if(!group.querySelector('.activity-item'))group.dataset.syntheticRequestGroup='true';
   const card=document.createElement('section');
   card.className='approval-card request-input-card';
   card.dataset.codexApprovalSurface='';
@@ -3107,7 +3111,8 @@ function renderMcpElicitationCard(req){
         collectors.push(()=>[key,inp.value===''?undefined:Number(inp.value)]);
       }else{
         const inp=document.createElement('input');inp.id=fieldId;inp.className='request-field-input';inp.required=required.has(key);
-        inp.type=schema.format==='email'?'email':schema.format==='uri'?'url':schema.format==='date'?'date':schema.format==='date-time'?'datetime-local':'text';
+        inp.type=schema.format==='email'?'email':schema.format==='uri'?'url':schema.format==='date'?'date':'text';
+        if(schema.format==='date-time')inp.placeholder='YYYY-MM-DDTHH:mm:ssZ';
         if(schema.minLength!=null)inp.minLength=Number(schema.minLength);
         if(schema.maxLength!=null)inp.maxLength=Number(schema.maxLength);
         if(schema.default!=null)inp.value=String(schema.default);

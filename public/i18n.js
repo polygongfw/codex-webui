@@ -460,7 +460,6 @@ Object.assign(ZH_CN, {
   "Generating image": "正在生成图片",
   "Image generation failed": "图片生成失败",
   "No active task": "没有活动任务",
-  "Loading page…": "正在加载页面…",
   "Loaded. If the page is blank, open it in a new tab.": "已加载。如果页面为空白，请在新标签页中打开。",
   "Page could not be loaded": "页面无法加载",
   "Page may have blocked embedding": "该页面可能禁止嵌入显示",

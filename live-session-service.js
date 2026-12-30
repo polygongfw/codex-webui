@@ -1,6 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { StringDecoder } from "node:string_decoder";
 
 const MAX_READ_CHUNK_BYTES = 2 * 1024 * 1024;
 const MAX_CACHED_SESSIONS = 200;
@@ -443,8 +442,10 @@ export class LiveSessionStore {
     } finally { closeSync(fd); }
   }
 
-  async #readUsageAsyncInternal(path, gen, attempt = 0) {
-    const fh = await open(path, "r");
+  async #readUsageAsyncInternal(path, gen) {
+    let fh = await open(path, "r");
+    let closed = false;
+    const closeFh = async () => { if (!closed) { closed = true; await fh.close().catch(() => {}); } };
     try {
       const st = await fh.stat();
       const size = st.size;
@@ -478,12 +479,13 @@ export class LiveSessionStore {
           } else {
             const lines = (remainder + decoded.text).split("\n");
             remainder = lines.pop() || "";
-            // If incremental append is huge (>4k lines), restart async from offset 0 onto local state to avoid unbounded buffering.
-            if (stagedLines.length + lines.length > 4000) {
-              await fh.close();
+            // If incremental append is huge (>4k non-empty lines), restart async from offset 0 onto local state to avoid unbounded buffering.
+            const nonEmpty = lines.filter((line) => line.trim());
+            if (stagedLines.length + nonEmpty.length > 4000) {
+              await closeFh();
               return this.#readUsageAsyncFull(path, gen);
             }
-            for (const line of lines) if (line.trim()) stagedLines.push(line);
+            for (const line of nonEmpty) stagedLines.push(line);
           }
           if (offset < size) await new Promise((resolve) => setImmediate(resolve));
         }
@@ -511,11 +513,8 @@ export class LiveSessionStore {
         return getUsage(fresh);
       }
       if (!latest || latest.ino !== ino || latest.offset !== startOffset) {
-        if (attempt < 1) {
-          await fh.close();
-          return this.#readUsageAsyncFull(path, gen);
-        }
-        return latest ? getUsage(latest) : getUsage(initEntry(ino));
+        await closeFh();
+        return this.#readUsageAsyncFull(path, gen);
       }
       for (const line of stagedLines) {
         try { applyRolloutEvent(latest.state, JSON.parse(line)); }
@@ -531,7 +530,7 @@ export class LiveSessionStore {
       this.#touchEntry(path, latest);
       return getUsage(latest);
     } finally {
-      await fh.close().catch(() => {});
+      await closeFh();
     }
   }
 
@@ -561,7 +560,7 @@ export class LiveSessionStore {
           if (offset < size) await new Promise((resolve) => setImmediate(resolve));
         }
       }
-      if (gen !== this.#generation) return getUsage({ ...initEntry(ino), state: workingState });
+      if (gen !== this.#generation) return null;
       const latest = this.#entries.get(path);
       if (latest && latest.ino === ino && latest.offset >= offset) {
         return getUsage(latest);
@@ -582,7 +581,7 @@ export class LiveSessionStore {
       this.#touchEntry(path, entry);
       return getUsage(entry);
     } finally {
-      await fh.close().catch(() => {});
+      await closeFh();
     }
   }
 

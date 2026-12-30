@@ -46,7 +46,7 @@ function safeFileUrlToPath(input) {
   return fileURLToPath(parsed);
 }
 
-function expandImagePath(value, home) {
+export function expandImagePath(value, home) {
   const input = String(value || "").trim();
   if (!input || input.length > 8192 || input.includes("\0")) throw new Error("Invalid image path");
   if (/^file:/i.test(input)) return safeFileUrlToPath(input);
@@ -60,23 +60,29 @@ export function resolveLocalImage(input, {
   cwd = process.cwd(),
   home = process.env.HOME || homedir(),
   allowedRoots = [home],
+  allowedExactPaths = null,
   allowTempRoots = [],
   maxBytes = LOCAL_IMAGE_MAX_BYTES,
 } = {}) {
   const expanded = expandImagePath(input, home);
-  if (isWindowsUnsafePath(expanded)) throw new Error("Invalid image path");
+  if (isWindowsUnsafePath(expanded) || isWindowsUnsafePath(String(cwd || ""))) throw new Error("Invalid image path");
   const candidate = resolve(isAbsolute(expanded) ? expanded : resolve(cwd, expanded));
   const lexicalRoots = (allowedRoots || []).map(root => resolve(root));
   const roots = canonicalRoots(allowedRoots);
-  if (!roots.length) throw new Error("No image roots are available");
-  if (!lexicalRoots.some(root => inside(candidate, root)) && !roots.some(root => inside(candidate, root))) {
+  if (!roots.length && !(allowedExactPaths && allowedExactPaths.size)) throw new Error("No image roots are available");
+  const inLexicalRoot = lexicalRoots.some(root => inside(candidate, root)) || roots.some(root => inside(candidate, root));
+  const exactKey = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const preAllowedExact = Boolean(allowedExactPaths && allowedExactPaths.has(exactKey(candidate)));
+  // Always reject leaf symlinks and non-files before calling realPath (and skip realPath for unapproved UNC/device paths).
+  if (!inLexicalRoot && !preAllowedExact && !(allowedExactPaths && allowedExactPaths.size && IMAGE_TYPES.has(extname(candidate).toLowerCase()))) {
     throw new Error("Image is outside allowed roots");
   }
-
   const metadata = lstatSync(candidate);
   if (metadata.isSymbolicLink() || !metadata.isFile()) throw new Error("Image not found");
   const path = realPath(candidate);
-  if (!roots.some(root => inside(path, root))) throw new Error("Image is outside allowed roots");
+  const inAllowedRoot = roots.some(root => inside(path, root));
+  const isAllowedExact = Boolean(allowedExactPaths && allowedExactPaths.has(exactKey(path)));
+  if (!inAllowedRoot && !isAllowedExact) throw new Error("Image is outside allowed roots");
   if (isSensitivePath(path, { canonicalAllowTempRoots: resolveAllowTempRoots(allowTempRoots) })) throw new Error("Image access denied");
 
   const contentType = IMAGE_TYPES.get(extname(path).toLowerCase());

@@ -82,18 +82,60 @@ export function parseCodexThreadLink(href = "") {
 
 export function splitUserMessageLinks(text = "") {
   const source = String(text || "");
-  if (!source.includes("codex://threads/")) return source ? [{ type: "text", value: source }] : [];
-  // Split around fenced/inline code spans first so literal examples stay plain text.
+  if (!/codex:\/\/threads\//i.test(source)) return source ? [{ type: "text", value: source }] : [];
+  // Scan fenced (```/~~~) and CommonMark backtick-run-length inline code spans so literals stay plain text.
   const segments = [];
-  const codeRe = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+)/g;
-  let lastSeg = 0;
-  let cm;
-  while ((cm = codeRe.exec(source))) {
-    if (cm.index > lastSeg) segments.push({ code: false, value: source.slice(lastSeg, cm.index) });
-    segments.push({ code: true, value: cm[0] });
-    lastSeg = codeRe.lastIndex;
+  let pos = 0;
+  let plainStart = 0;
+  const flushPlain = (end) => {
+    if (end > plainStart) segments.push({ code: false, value: source.slice(plainStart, end) });
+  };
+  while (pos < source.length) {
+    const ch = source[pos];
+    if ((pos === 0 || source[pos - 1] === "\n") && (ch === "`" || ch === "~" || ch === " ")) {
+      const fenceMatch = source.slice(pos).match(/^ {0,3}(`{3,}[^`\n]*|~{3,}[^\n]*)(?:\n|$)/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1].match(/^(`+|~+)/)[1];
+        flushPlain(pos);
+        const closeRe = new RegExp(`(?:^|\\n) {0,3}${marker[0]}{${marker.length},}[ \\t]*(?=\\n|$)`);
+        const afterOpen = pos + fenceMatch[0].length;
+        const closeMatch = closeRe.exec(source.slice(afterOpen));
+        const end = closeMatch ? afterOpen + closeMatch.index + closeMatch[0].length : source.length;
+        segments.push({ code: true, value: source.slice(pos, end) });
+        pos = end;
+        plainStart = pos;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      let runEnd = pos;
+      while (runEnd < source.length && source[runEnd] === "`") runEnd += 1;
+      const tickLen = runEnd - pos;
+      let scan = runEnd;
+      let closeEnd = -1;
+      while (scan < source.length) {
+        if (source[scan] === "`") {
+          let ce = scan;
+          while (ce < source.length && source[ce] === "`") ce += 1;
+          if (ce - scan === tickLen) { closeEnd = ce; break; }
+          scan = ce;
+        } else {
+          scan += 1;
+        }
+      }
+      if (closeEnd >= 0) {
+        flushPlain(pos);
+        segments.push({ code: true, value: source.slice(pos, closeEnd) });
+        pos = closeEnd;
+        plainStart = pos;
+        continue;
+      }
+      pos = runEnd;
+      continue;
+    }
+    pos += 1;
   }
-  if (lastSeg < source.length) segments.push({ code: false, value: source.slice(lastSeg) });
+  flushPlain(source.length);
 
   const parts = [];
   const pushText = (v) => {
@@ -266,12 +308,15 @@ function renderFileReference(reference, label, cwd) {
 
 function protectLocalProtocolLinks(html) {
   const references = [];
-  const protectedHtml = html.replace(/\bhref=(?:("|')((?:file|sandbox):[^"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^"']*)?)\1|((?:file|sandbox):[^\s>"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^\s>"']*)?))/gi, (_, quote, quotedHref, bareHref) => {
-    const href = quotedHref ?? bareHref;
+  const replaceHref = (attrs) => attrs.replace(/\bhref=(?:("|')((?:file|sandbox):[^"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^"']*)?)\1|((?:file|sandbox):[^\s>"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^\s>"']*)?))/gi, (_, quote, quotedHref, bareHref) => {
+    const rawHref = quotedHref ?? bareHref;
+    const decodedHref = decodeAttribute(rawHref);
     const q = quote || '"';
-    const index = references.push(href) - 1;
+    const index = references.push(decodedHref) - 1;
     return `href=${q}#codex-local-reference-${index}${q}`;
   });
+  // Restrict replacement strictly to real <a> opening tags so plain prose and escaped &lt;a ...&gt; are never mutated.
+  const protectedHtml = html.replace(/<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi, (_, attrs) => `<a${replaceHref(attrs)}>`);
   return {
     html: protectedHtml,
     restore(value) {

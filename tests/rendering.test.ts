@@ -213,5 +213,19 @@ describe("assistant Markdown and LaTeX rendering", () => {
     const t0 = performance.now();
     splitUserMessageLinks("[".repeat(30000) + `a](codex://threads/${id}`);
     expect(performance.now() - t0).toBeLessThan(150);
+    // Uppercase scheme, multi-backtick code span, and multiline code span.
+    expect(splitUserMessageLinks(`CODEX://threads/${id}`)).toEqual([
+      { type: "thread", label: `CODEX://threads/${id}`, threadId: id },
+    ]);
+    expect(splitUserMessageLinks(`\`\`foo \`codex://threads/${id}\` bar\`\``)).toEqual([
+      { type: "text", value: `\`\`foo \`codex://threads/${id}\` bar\`\`` },
+    ]);
+    expect(splitUserMessageLinks(`\`a\ncodex://threads/${id}\``)).toEqual([
+      { type: "text", value: `\`a\ncodex://threads/${id}\`` },
+    ]);
+    // Plain prose with href=file:// must not be rewritten into quoted attributes.
+    const proseHtml = renderAssistantMarkdown("text href=file:///tmp/a.txt more");
+    expect(proseHtml).toContain("href=file:///tmp/a.txt");
+    expect(proseHtml).not.toContain('href="file:///tmp/a.txt"');
   });
 });

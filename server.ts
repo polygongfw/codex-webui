@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { statSync, createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { statSync, lstatSync, createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open as openFile, readdir, realpath as realpathAsync, rm, stat } from "node:fs/promises";
 import { join, relative, resolve, extname, basename, isAbsolute, sep } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir, networkInterfaces, tmpdir } from "node:os";
-import { StringDecoder } from "node:string_decoder";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import { WebSocketServer, WebSocket } from "ws";
 import { defaultBrowseRoots, isDirectory, listFolders, resolveBrowsePath } from "./folder-service.js";
@@ -17,8 +16,8 @@ import { createTerminalSession, normalizeTerminalResize, resolveTerminalCwd } fr
 import { readWorkspaceContextAsync } from "./workspace-context.js";
 import { searchWorkspaceFiles } from "./file-search.js";
 import { resolveLocalFile } from "./file-service.js";
-import { resolveLocalImage } from "./image-service.js";
-import { isSafeUploadFilename, realPath } from "./security-paths.js";
+import { expandImagePath, resolveLocalImage } from "./image-service.js";
+import { isSafeUploadFilename, isWindowsUnsafePath, realPath } from "./security-paths.js";
 import { createSidebarProjects } from "./sidebar-projects.js";
 import { LiveSessionStore } from "./live-session-service.js";
 import {
@@ -132,17 +131,18 @@ const imageRoots = [...new Set([...workspaceRoots, uploadRoot, ...posixTmpRoots]
 const proxiedImageRoots = [...new Set([...proxiedProjectRoots, uploadRoot])];
 const allowedCodexImagePaths = new Set<string>();
 const MAX_ALLOWED_CODEX_IMAGES = 1000;
-function recordAllowedCodexImagePath(rawPath: unknown) {
+function recordAllowedCodexImagePath(rawPath: unknown, cwd = defaultCwd) {
   if (typeof rawPath !== "string") return;
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > 8192 || trimmed.includes("\0")) return;
+  if (!trimmed || trimmed.length > 8192 || trimmed.includes("\0") || /^(?:https?:|data:|blob:)/i.test(trimmed)) return;
   try {
-    let cleaned = trimmed.replace(/^file:\/\//i, "").replace(/^sandbox:/i, "");
-    if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) cleaned = cleaned.slice(1);
-    const resolved = resolve(cleaned);
-    if (!/\.(?:avif|bmp|gif|jpe?g|png|webp)$/i.test(resolved)) return;
-    let canonical = resolved;
-    try { canonical = realPath(resolved); } catch { return; }
+    const expanded = expandImagePath(trimmed, homeDir);
+    if (isWindowsUnsafePath(expanded) || isWindowsUnsafePath(String(cwd || ""))) return;
+    const candidate = resolve(isAbsolute(expanded) ? expanded : resolve(cwd || defaultCwd, expanded));
+    if (!/\.(?:avif|bmp|gif|jpe?g|png|webp)$/i.test(candidate)) return;
+    const meta = lstatSync(candidate);
+    if (meta.isSymbolicLink() || !meta.isFile()) return;
+    const canonical = realPath(candidate);
     const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
     allowedCodexImagePaths.delete(key);
     allowedCodexImagePaths.add(key);
@@ -151,24 +151,28 @@ function recordAllowedCodexImagePath(rawPath: unknown) {
     }
   } catch {}
 }
-function recordAllowedImagesFromItem(item: any) {
+function recordAllowedImagesFromItem(item: any, cwd = defaultCwd) {
   if (!item || typeof item !== "object") return;
-  if (item.type === "imageView") {
-    if (Array.isArray(item.imagePaths)) for (const p of item.imagePaths) recordAllowedCodexImagePath(p);
-    recordAllowedCodexImagePath(item.path);
-  } else if (item.type === "imageGeneration") {
-    recordAllowedCodexImagePath(item.path || item.src);
+  const itemCwd = typeof item.cwd === "string" && item.cwd.trim() ? item.cwd : cwd;
+  if (item.type === "imageView" || item.type === "imageGeneration") {
+    if (Array.isArray(item.imagePaths)) for (const p of item.imagePaths) recordAllowedCodexImagePath(p, itemCwd);
+    for (const v of [item.path, item.imagePath, item.src, item.url, item.imageUrl, item.image_url]) {
+      recordAllowedCodexImagePath(typeof v === "string" ? v : v?.url, itemCwd);
+    }
   }
   if (Array.isArray(item.content)) {
     for (const part of item.content) {
       if (!part || typeof part !== "object") continue;
       if (/image/i.test(String(part.type || ""))) {
-        recordAllowedCodexImagePath(part.path || part.imagePath || part.url || part.imageUrl || part.image_url?.url);
+        for (const v of [part.path, part.imagePath, part.src, part.url, part.imageUrl, part.image_url]) {
+          recordAllowedCodexImagePath(typeof v === "string" ? v : v?.url, itemCwd);
+        }
       }
     }
   }
 }
-function recordAllowedImagesFromRpc(result: any) {
+function recordAllowedImagesFromRpc(result: any, fallbackCwd = defaultCwd) {
+  const threadCwd = typeof result?.thread?.cwd === "string" && result.thread.cwd.trim() ? result.thread.cwd : fallbackCwd;
   const turns = [
     ...(Array.isArray(result?.thread?.turns) ? result.thread.turns : []),
     ...(Array.isArray(result?.data) ? result.data : []),
@@ -176,7 +180,7 @@ function recordAllowedImagesFromRpc(result: any) {
   ];
   for (const turn of turns) {
     if (!Array.isArray(turn?.items)) continue;
-    for (const item of turn.items) recordAllowedImagesFromItem(item);
+    for (const item of turn.items) recordAllowedImagesFromItem(item, threadCwd);
   }
 }
 const fileRoots = [...new Set([...workspaceRoots, uploadRoot, ...posixTmpRoots])];
@@ -540,11 +544,13 @@ async function collectRolloutFiles(root: string, deadline: number, signal?: Abor
     try { entries = await readdir(dir, { withFileTypes: true }); } catch { continue; }
     const subdirs: string[] = [];
     for (const ent of entries) {
+      if (signal?.aborted || Date.now() >= deadline) { truncated = true; break; }
       if (ent.isSymbolicLink()) continue;
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
         subdirs.push(full);
       } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+        if (files.length >= THREAD_SEARCH_MAX_FILES * 4) { truncated = true; break; }
         try {
           const st = await lstat(full);
           if (st.isSymbolicLink() || !st.isFile()) continue;
@@ -711,16 +717,35 @@ const PROXIED_CWD_RPC_METHODS = new Set(["thread/start", "thread/fork", "thread/
 
 function validateProxiedRpcParams(method: string, params: any) {
   if (!PROXIED_CWD_RPC_METHODS.has(method)) return;
-  if (typeof params.cwd !== "string" || !params.cwd.trim()) return;
-  // Allow defaultCwd + configured browse/allowed roots (includes CODEX_WEBUI_ALLOWED_ROOTS) while rejecting outside/sensitive paths.
-  params.cwd = resolveBrowsePath(params.cwd, workspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
+  if (typeof params.cwd === "string" && params.cwd.trim()) {
+    // Allow defaultCwd + configured browse/allowed roots (includes CODEX_WEBUI_ALLOWED_ROOTS) while rejecting outside/sensitive paths.
+    params.cwd = resolveBrowsePath(params.cwd, workspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
+  }
+  // Prevent proxied clients from self-authorizing arbitrary host images via turn/start or turn/steer localImage inputs.
+  if ((method === "turn/start" || method === "turn/steer") && Array.isArray(params.input)) {
+    const reqCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : defaultCwd;
+    for (const part of params.input) {
+      if (!part || typeof part !== "object" || !/image/i.test(String(part.type || ""))) continue;
+      const candidate = typeof part.path === "string" ? part.path : (typeof part.url === "string" && !/^(?:https?:|data:|blob:)/i.test(part.url) ? part.url : "");
+      if (!candidate) continue;
+      const verified = resolveLocalImage(candidate, {
+        cwd: reqCwd,
+        home: homeDir,
+        allowedRoots: proxiedImageRoots,
+        allowTempRoots: tempAllowRoots,
+      });
+      if (typeof part.path === "string") part.path = verified.path;
+    }
+  }
 }
 
 function sanitizeMcpErrorText(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   return raw
-    .replace(/Bearer\s+[^\s"']+/gi, "Bearer [redacted]")
-    .replace(/([?&](?:token|api[_-]?key|secret|password|key)=)[^&\s"']+/gi, "$1[redacted]")
+    .replace(/\b(Bearer|Basic|Token)\s+[^\s"',;]+/gi, "$1 [redacted]")
+    .replace(/(https?:\/\/)([^/@\s:]+):([^/@\s]+)@/gi, "$1[redacted]@")
+    .replace(/((?:x-api-key|authorization|api[_-]?key|access[_-]?token|client[_-]?secret|secret|password)\s*[:=]\s*)[^\s&"',;]+/gi, "$1[redacted]")
+    .replace(/([?&](?:token|api[_-]?key|access[_-]?token|client[_-]?secret|secret|password|key)=)[^&\s"']+/gi, "$1[redacted]")
     .slice(0, 260);
 }
 
@@ -752,7 +777,7 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
       let params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? { ...message.params } : {};
       if (message.method === "thread/name/set") {
         if (typeof params.threadId !== "string" || !params.threadId.trim()) throw new Error("Invalid thread id");
-        const cleanName = String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 110);
+        const cleanName = Array.from(String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 110).join("");
         if (!cleanName) throw new Error("Invalid chat title");
         params = { threadId: params.threadId.trim(), name: cleanName };
       } else if (message.method === "thread/compact/start") {
@@ -1377,9 +1402,9 @@ const server = createServer(async (req, res) => {
     try {
       const q = Array.from(url.searchParams.get("q") || "").slice(0, 120).join("");
       const data = await searchThreadRollouts(q, abortController.signal);
-      if (!res.writableEnded) sendJson(res, 200, data);
+      if (!res.writableEnded && !res.destroyed && !abortController.signal.aborted) sendJson(res, 200, data);
     } catch (error: any) {
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed && !abortController.signal.aborted) {
         const status = error?.code === "SEARCH_BUSY" ? 429 : 500;
         sendJson(res, status, { error: error instanceof Error ? error.message : String(error) });
       }
@@ -1524,22 +1549,11 @@ const server = createServer(async (req, res) => {
       const rawImgPath = url.searchParams.get("path");
       const reqCwd = url.searchParams.get("cwd") || defaultCwd;
       const proxied = isProxiedRequest(req);
-      let effectiveAllowedRoots = proxied ? proxiedImageRoots : imageRoots;
-      if (proxied && rawImgPath) {
-        try {
-          let cleaned = rawImgPath.trim().replace(/^file:\/\//i, "").replace(/^sandbox:/i, "");
-          if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) cleaned = cleaned.slice(1);
-          const canon = realPath(resolve(isAbsolute(cleaned) ? cleaned : resolve(reqCwd, cleaned)));
-          const key = process.platform === "win32" ? canon.toLowerCase() : canon;
-          if (allowedCodexImagePaths.has(key)) {
-            effectiveAllowedRoots = [...new Set([...proxiedImageRoots, resolve(canon, "..")])];
-          }
-        } catch {}
-      }
       const image = resolveLocalImage(rawImgPath, {
         cwd: reqCwd,
         home: homeDir,
-        allowedRoots: effectiveAllowedRoots,
+        allowedRoots: proxied ? proxiedImageRoots : imageRoots,
+        allowedExactPaths: proxied ? allowedCodexImagePaths : null,
         allowTempRoots: tempAllowRoots,
       });
       res.writeHead(200, {

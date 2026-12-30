@@ -229,12 +229,17 @@ describe("Desktop-style live session reader", () => {
     const path = join(dir, "rollout.jsonl");
     const store = new LiveSessionStore();
     try {
-      const padding = "x".repeat(2 * 1024 * 1024 - 120);
-      // Place a 3-byte UTF-8 char ("中") right across the 2 MiB chunk boundary.
+      const chunkBytes = 2 * 1024 * 1024;
       const prefix = line("event_msg", { type: "task_started", turn_id: "tu", started_at: 1 });
-      const msg1 = JSON.stringify({ timestamp: "2026-08-11T06:26:25.000Z", type: "event_msg", payload: { type: "user_message", message: padding + "中文测试" } }) + "\n";
+      const msgHead = '{"timestamp":"2026-08-11T06:26:25.000Z","type":"event_msg","payload":{"type":"user_message","message":"';
+      const padLen = chunkBytes - Buffer.byteLength(prefix + msgHead, "utf8") - 1;
+      expect(padLen).toBeGreaterThan(0);
+      // Byte 2MiB falls strictly inside the 3-byte UTF-8 sequence for "中".
+      const msg1 = `${msgHead}${"x".repeat(padLen)}中文测试"}}\n`;
+      const fullBuf = Buffer.from(prefix + msg1, "utf8");
+      expect(fullBuf[chunkBytes - 1]).toBe(0xe4);
       const tokenLine = line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 700, cached_input_tokens: 500, output_tokens: 100, total_tokens: 800 }, last_token_usage: { input_tokens: 700, cached_input_tokens: 500, output_tokens: 100, total_tokens: 800 }, model_context_window: 8000 } });
-      writeFileSync(path, prefix + msg1 + tokenLine);
+      writeFileSync(path, Buffer.concat([fullBuf, Buffer.from(tokenLine, "utf8")]));
       const asyncP = store.readUsageAsync(path);
       const syncSnap = store.read(path);
       const asyncUsage = await asyncP;
@@ -242,7 +247,8 @@ describe("Desktop-style live session reader", () => {
       expect(asyncUsage.turnUsage.tu.totalTokens).toBe(800);
       expect(asyncUsage).toEqual(store.readUsage(path));
       store.clear();
-      expect((await store.readUsageAsync(path)).turnUsage.tu.totalTokens).toBe(800);
+      const postClear = await store.readUsageAsync(path);
+      expect(postClear.turnUsage.tu.totalTokens).toBe(800);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
