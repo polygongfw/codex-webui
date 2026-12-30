@@ -1033,6 +1033,16 @@ details[open]>summary .files-tree-chevron{transform:rotate(90deg)}
 .msg-actions-user .msg-meta{margin-left:2px}
 .chat-date-divider{display:flex;align-items:center;justify-content:center;margin:14px 0 6px;color:var(--app-text-tertiary);font:11.5px/16px var(--ui);font-variant-numeric:tabular-nums;user-select:none}
 .chat-date-divider>span{padding:2px 10px;border-radius:999px;background:color-mix(in srgb,var(--app-fog) 85%,transparent)}
+.context-compaction-notice{display:flex;align-items:center;gap:6px;padding:6px 0;color:var(--app-text-tertiary);font:12.5px/1.4 var(--ui);user-select:none}
+.context-compaction-icon,.context-compaction-icon svg{width:13px;height:13px;min-width:13px;flex:0 0 13px}
+.turn-outcome-slot:empty{display:none}
+.turn-outcome-notice{display:flex;align-items:flex-start;gap:10px;margin-top:12px;padding:11px 14px;border-radius:14px;border:1px solid var(--app-border-default);background:color-mix(in srgb,var(--app-fog) 60%,var(--app-main));color:var(--app-text);font:13px/1.5 var(--ui);overflow-wrap:anywhere}
+.turn-outcome-notice.is-error{border-color:color-mix(in srgb,var(--danger) 34%,var(--app-border-default))}
+.turn-outcome-notice.is-error .turn-outcome-icon{color:var(--danger)}
+.turn-outcome-notice.is-interrupted{padding:6px 10px;border-style:dashed;background:transparent;color:var(--app-text-tertiary);font-size:12.5px;align-items:center;gap:6px}
+.turn-outcome-icon,.turn-outcome-icon svg{width:16px;height:16px;min-width:16px;flex:0 0 16px;margin-top:1px}
+.turn-outcome-notice.is-interrupted .turn-outcome-icon,.turn-outcome-notice.is-interrupted .turn-outcome-icon svg{width:14px;height:14px;min-width:14px;margin-top:0}
+.turn-outcome-copy{min-width:0;flex:1;white-space:pre-wrap}
 
 /* DSH-inspired Chat / Trace view switcher */
 .conversation-view-tabs{flex:0 0 auto;display:flex;align-items:center;gap:14px;height:36px;padding:0 max(20px,calc((100% - 760px)/2));border-bottom:1px solid color-mix(in srgb,var(--app-border) 75%,transparent);background:var(--bg);user-select:none}
