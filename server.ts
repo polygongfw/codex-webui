@@ -195,7 +195,10 @@ const reviewDiffs = new ReviewDiffStore();
 const sidebarProjects = createSidebarProjects(request);
 const liveSessions = new LiveSessionStore();
 const threadPaths = new Map<string, string>();
+const threadCwds = new Map<string, string>();
+const liveTurnFileChanges = new Map<string, Map<string, any[]>>();
 const MAX_THREAD_PATHS = 2000;
+const MAX_LIVE_TURN_FILE_CHANGES = 200;
 const MAX_STDOUT_LINE_BYTES = 32 * 1024 * 1024;
 const MAX_TERMINAL_SESSIONS = 12;
 let codexSessionsRoot = resolve(homeDir, ".codex", "sessions");
@@ -244,6 +247,8 @@ function handleCodexExit(child: ChildProcessWithoutNullStreams, code: number | n
   defaultModelConfig = { defaultModel: null, defaultEffort: null };
   accountLoader.invalidate();
   reviewDiffs.clear();
+  threadCwds.clear();
+  liveTurnFileChanges.clear();
   activeServerRequests.clear();
   broadcast({ type: "bridge/status", status: "disconnected", code, signal });
   for (const item of pending.values()) item.reject(new Error("Codex app-server exited"));
@@ -400,12 +405,18 @@ function handleCodex(message: any) {
     if (message.method === "turn/diff/updated") reviewDiffs.record(message.params || {});
     if (message.method === "item/fileChange/patchUpdated") recordFileChangeDiff(message.params || {});
     if (message.method === "item/completed" && message.params?.item?.type === "fileChange") {
-      recordFileChangeDiff({ ...message.params, changes: message.params.item.changes });
+      recordFileChangeDiff({ ...message.params, itemId: message.params.item.id, changes: message.params.item.changes });
     }
     if ((message.method === "item/completed" || message.method === "item/started") && message.params?.item) {
       recordAllowedImagesFromItem(message.params.item);
     }
     if (message.method === "turn/completed") {
+      const tId = typeof message.params?.threadId === "string" ? message.params.threadId : "";
+      const turnObj = message.params?.turn;
+      if (tId && turnObj && typeof turnObj.id === "string") {
+        recordReviewDiffsFromRpc("thread/read", { threadId: tId }, { thread: { id: tId, cwd: threadCwds.get(tId) || "", turns: [turnObj] } });
+        liveTurnFileChanges.delete(`${tId}\0${turnObj.id}`);
+      }
       recordAllowedImagesFromRpc(message.params);
       notifyNtfyTurnCompleted(message.params || {});
     }
@@ -430,8 +441,26 @@ async function notifyNtfyTurnCompleted(params: any) {
   }
 }
 
-function recordFileChangeDiff({ threadId, turnId, changes }: any) {
-  const diff = unifiedDiffFromFileChanges(Array.isArray(changes) ? changes : []);
+function recordFileChangeDiff({ threadId, turnId, itemId, changes, cwd }: any) {
+  const list = Array.isArray(changes) ? changes : [];
+  const resolvedCwd = typeof cwd === "string" && cwd.trim() ? cwd : (typeof threadId === "string" ? threadCwds.get(threadId) || "" : "");
+  let allChanges = list;
+  if (typeof threadId === "string" && threadId && typeof turnId === "string" && turnId && itemId != null && String(itemId)) {
+    const key = `${threadId}\0${turnId}`;
+    let items = liveTurnFileChanges.get(key);
+    if (!items) {
+      items = new Map<string, any[]>();
+    } else {
+      liveTurnFileChanges.delete(key);
+    }
+    if (list.length) items.set(String(itemId), list);
+    liveTurnFileChanges.set(key, items);
+    while (liveTurnFileChanges.size > MAX_LIVE_TURN_FILE_CHANGES) {
+      liveTurnFileChanges.delete(liveTurnFileChanges.keys().next().value!);
+    }
+    allChanges = [...items.values()].flat();
+  }
+  const diff = unifiedDiffFromFileChanges(allChanges, { cwd: resolvedCwd });
   if (diff) reviewDiffs.record({ threadId, turnId, diff });
 }
 
@@ -440,9 +469,15 @@ function recordReviewDiffsFromRpc(method: string, params: any, result: any) {
   const threadId = result?.thread?.id || params?.threadId;
   const turns = result?.thread?.turns || result?.data || [];
   if (typeof threadId !== "string" || !Array.isArray(turns)) return;
+  const threadCwd = typeof result?.thread?.cwd === "string" && result.thread.cwd.trim() ? result.thread.cwd : (threadCwds.get(threadId) || "");
+  if (threadCwd) {
+    threadCwds.delete(threadId);
+    threadCwds.set(threadId, threadCwd);
+    while (threadCwds.size > MAX_THREAD_PATHS) threadCwds.delete(threadCwds.keys().next().value!);
+  }
   for (const turn of turns) {
     const changes = (turn?.items || []).flatMap((item: any) => item?.type === "fileChange" && Array.isArray(item.changes) ? item.changes : []);
-    const diff = unifiedDiffFromFileChanges(changes);
+    const diff = unifiedDiffFromFileChanges(changes, { cwd: threadCwd });
     if (typeof turn?.id === "string" && diff) reviewDiffs.record({ threadId, turnId: turn.id, diff });
   }
 }
@@ -454,6 +489,11 @@ function recordThreadPathsFromRpc(result: any) {
       threadPaths.delete(thread.id);
       threadPaths.set(thread.id, thread.path);
       while (threadPaths.size > MAX_THREAD_PATHS) threadPaths.delete(threadPaths.keys().next().value!);
+    }
+    if (typeof thread?.id === "string" && typeof thread?.cwd === "string" && thread.cwd.trim()) {
+      threadCwds.delete(thread.id);
+      threadCwds.set(thread.id, thread.cwd);
+      while (threadCwds.size > MAX_THREAD_PATHS) threadCwds.delete(threadCwds.keys().next().value!);
     }
   }
 }

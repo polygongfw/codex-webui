@@ -5,6 +5,7 @@ import {
   summarizeActivity,
   createReviewPreferences,
   splitDiffHunk,
+  splitDisplayPath,
   unifiedDiffFromFileChanges,
 } from "../public/codex-surfaces.js";
 
@@ -96,6 +97,44 @@ describe("Codex review surfaces", () => {
     expect(review.linesDeleted).toBe(1);
     expect(review.files.map(file => file.path)).toEqual(["src/a.ts", "src/new.ts"]);
     expect(diff).toContain("--- /dev/null\n+++ b/src/new.ts");
+  });
+
+  test("merges repeated edits to the same file and relativizes Windows paths when cwd is given", () => {
+    const cwd = "D:\\SampleRepo";
+    const diff = unifiedDiffFromFileChanges([
+      { path: "D:\\SampleRepo\\tools\\sample-tool\\sample-tool.mjs", kind: { type: "update" }, diff: "@@ -1,2 +1,3 @@\n a\n+b\n c" },
+      { path: "D:\\SampleRepo\\tools\\sample-tool\\sample-tool.mjs", kind: { type: "update" }, diff: "@@ -10,2 +11,2 @@\n-old\n+new" },
+      { path: "D:\\SampleRepo\\tools\\sample-tool\\README.md", kind: { type: "update" }, diff: "@@ -1 +1,2 @@\n h\n+more" },
+    ], { cwd });
+    expect(diff).toContain("diff --git a/tools/sample-tool/sample-tool.mjs b/tools/sample-tool/sample-tool.mjs");
+    expect(diff).not.toContain("D:\\SampleRepo");
+    const review = parseUnifiedDiff(diff);
+    expect(review.fileCount).toBe(2);
+    expect(review.linesAdded).toBe(3);
+    expect(review.linesDeleted).toBe(1);
+    expect(review.files[0]).toMatchObject({ path: "tools/sample-tool/sample-tool.mjs", linesAdded: 2, linesDeleted: 1 });
+    expect(review.files[0].hunks.length).toBe(2);
+    expect(review.files[1]).toMatchObject({ path: "tools/sample-tool/README.md", linesAdded: 1, linesDeleted: 0 });
+  });
+
+  test("wraps raw add and delete fileChange content into valid unified hunks", () => {
+    const diff = unifiedDiffFromFileChanges([
+      { path: "src/created.ts", kind: { type: "add" }, diff: "export const a = 1;\nexport const b = 2;\n" },
+      { path: "src/removed.ts", kind: { type: "delete" }, diff: "legacy();\n" },
+    ]);
+    const review = parseUnifiedDiff(diff);
+    expect(review.fileCount).toBe(2);
+    expect(review.linesAdded).toBe(2);
+    expect(review.linesDeleted).toBe(1);
+    expect(diff).toContain("new file mode 100644\n--- /dev/null\n+++ b/src/created.ts\n@@ -0,0 +1,2 @@\n+export const a = 1;\n+export const b = 2;");
+    expect(diff).toContain("deleted file mode 100644\n--- a/src/removed.ts\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-legacy();");
+  });
+
+  test("splits display paths relative to cwd", () => {
+    expect(splitDisplayPath("D:\\SampleRepo\\tools\\sample-tool\\sample-tool.mjs", "D:\\SampleRepo"))
+      .toEqual({ full: "tools/sample-tool/sample-tool.mjs", dir: "tools/sample-tool/", name: "sample-tool.mjs" });
+    expect(splitDisplayPath("/repo/README.md", "/repo")).toEqual({ full: "README.md", dir: "", name: "README.md" });
+    expect(splitDisplayPath("D:\\Other\\file.ts", "D:\\SampleRepo")).toEqual({ full: "D:/Other/file.ts", dir: "D:/Other/", name: "file.ts" });
   });
 });
 

@@ -110,27 +110,70 @@ function cleanDiffPath(value = "") {
   return value.replace(/^[ab]\//, "").replace(/\t.*$/, "");
 }
 
+function normalizeSlashPath(value = "") {
+  return String(value || "").replace(/\\/g, "/");
+}
+
+function relativizeDiffPath(filePath = "", cwd = "") {
+  const raw = String(filePath || "");
+  if (!raw || !cwd) return raw;
+  const normFile = normalizeSlashPath(raw);
+  let normCwd = normalizeSlashPath(cwd).replace(/\/+$/, "");
+  if (/^[A-Za-z]:$/.test(normCwd)) normCwd += "/";
+  if (!normCwd) return raw;
+  const isWin = /^[A-Za-z]:\//.test(normFile) || /^[A-Za-z]:\//.test(normCwd);
+  const cmpFile = isWin ? normFile.toLowerCase() : normFile;
+  const cmpCwd = isWin ? normCwd.toLowerCase() : normCwd;
+  const prefix = cmpCwd.endsWith("/") ? cmpCwd : `${cmpCwd}/`;
+  if (cmpFile.startsWith(prefix)) return normFile.slice(prefix.length);
+  return raw;
+}
+
+export function splitDisplayPath(rawPath = "", cwd = "") {
+  const full = normalizeSlashPath(relativizeDiffPath(rawPath, cwd));
+  const slash = full.lastIndexOf("/");
+  if (slash < 0) return { full, dir: "", name: full };
+  return { full, dir: full.slice(0, slash + 1), name: full.slice(slash + 1) };
+}
+
 export function parseUnifiedDiff(diff = "") {
   const files = [];
+  const filesByPath = new Map();
   let file = null;
   let hunk = null;
   let linesAdded = 0;
   let linesDeleted = 0;
+  const getOrCreateFile = (path, oldPath = "") => {
+    const key = path;
+    let existing = filesByPath.get(key);
+    if (!existing) {
+      existing = { path, oldPath, linesAdded: 0, linesDeleted: 0, hunks: [] };
+      filesByPath.set(key, existing);
+      files.push(existing);
+    }
+    return existing;
+  };
   for (const raw of String(diff).split("\n")) {
     const git = raw.match(/^diff --git a\/(.+) b\/(.+)$/);
     if (git) {
-      file = { path: git[2], oldPath: git[1], linesAdded: 0, linesDeleted: 0, hunks: [] };
-      files.push(file);
+      file = getOrCreateFile(git[2], git[1]);
       hunk = null;
       continue;
     }
     if (!file && raw.startsWith("+++ ")) {
-      file = { path: cleanDiffPath(raw.slice(4)), oldPath: "", linesAdded: 0, linesDeleted: 0, hunks: [] };
-      files.push(file);
+      file = getOrCreateFile(cleanDiffPath(raw.slice(4)), "");
     }
     if (!file) continue;
-    if (!hunk && raw.startsWith("--- ")) { file.oldPath = cleanDiffPath(raw.slice(4)); continue; }
-    if (!hunk && raw.startsWith("+++ ")) { file.path = cleanDiffPath(raw.slice(4)); continue; }
+    if (!hunk && raw.startsWith("--- ")) { if (!file.oldPath) file.oldPath = cleanDiffPath(raw.slice(4)); continue; }
+    if (!hunk && raw.startsWith("+++ ")) {
+      const nextPath = cleanDiffPath(raw.slice(4));
+      if (nextPath && nextPath !== "/dev/null" && nextPath !== file.path && !filesByPath.has(nextPath)) {
+        filesByPath.delete(file.path);
+        file.path = nextPath;
+        filesByPath.set(nextPath, file);
+      }
+      continue;
+    }
     if (raw.startsWith("@@")) {
       hunk = { header: raw, lines: [] };
       file.hunks.push(hunk);
@@ -150,25 +193,45 @@ function fileChangeKind(change = {}) {
   return typeof change.kind === "string" ? change.kind : change.kind?.type || "update";
 }
 
-export function unifiedDiffFromFileChanges(changes = []) {
+function wrapRawContentHunk(rawDiff, prefix) {
+  const normalized = String(rawDiff || "").replace(/\r\n/g, "\n");
+  const hasTrailingNewline = normalized.endsWith("\n");
+  const body = hasTrailingNewline ? normalized.slice(0, -1) : normalized;
+  const lines = body.split("\n");
+  const header = prefix === "+" ? `@@ -0,0 +1,${lines.length} @@` : `@@ -1,${lines.length} +0,0 @@`;
+  const noNewline = hasTrailingNewline ? "" : "\n\\ No newline at end of file";
+  return `${header}\n${lines.map((line) => `${prefix}${line}`).join("\n")}${noNewline}`;
+}
+
+export function unifiedDiffFromFileChanges(changes = [], { cwd = "" } = {}) {
   const sections = [];
   for (const change of changes) {
-    const path = String(change?.path || change?.filePath || "");
-    const diff = String(change?.diff || change?.unified_diff || "").trimEnd();
-    if (!path || !diff || /[\r\n]/.test(path)) continue;
+    const rawPath = String(change?.path || change?.filePath || "");
+    const rawDiff = String(change?.diff || change?.unified_diff || "");
+    const diff = rawDiff.trimEnd();
+    if (!rawPath || !diff || /[\r\n]/.test(rawPath)) continue;
+    const path = relativizeDiffPath(rawPath, cwd);
     if (/^diff --git /m.test(diff)) {
       sections.push(diff);
       continue;
     }
     const kind = fileChangeKind(change);
+    const hasHunk = /^@@ /m.test(diff);
+    const hasHeaders = /^--- /m.test(diff) && /^\+\+\+ /m.test(diff);
     const oldPath = kind === "add" ? "/dev/null" : `a/${path}`;
     const newPath = kind === "delete" ? "/dev/null" : `b/${path}`;
-    const metadata = /^--- /m.test(diff) && /^\+\+\+ /m.test(diff)
-      ? diff
-      : `--- ${oldPath}\n+++ ${newPath}\n${diff}`;
+    let hunkBody = diff;
+    let modeLine = "";
+    if (!hasHunk && !hasHeaders && (kind === "add" || kind === "delete")) {
+      hunkBody = wrapRawContentHunk(rawDiff, kind === "add" ? "+" : "-");
+      modeLine = kind === "add" ? "new file mode 100644\n" : "deleted file mode 100644\n";
+    }
+    const metadata = hasHeaders
+      ? hunkBody
+      : `${modeLine}--- ${oldPath}\n+++ ${newPath}\n${hunkBody}`;
     sections.push(`diff --git a/${path} b/${path}\n${metadata}`);
   }
-  return sections.join("\n");
+  return sections.length ? `${sections.join("\n")}\n` : "";
 }
 
 function shellWords(command = "") {
