@@ -231,10 +231,11 @@ export function summarizeActivity(item) {
   const active = status === "inProgress" || status === "running" || status === "pendingInit";
   const failed = ["failed", "declined", "errored", "interrupted", "cancelled", "canceled"].includes(status);
   if (item.type === "imageView") {
-    const paths = item.imagePaths?.length ? item.imagePaths : (item.path ? [item.path] : []);
+    const rawPaths = [...(Array.isArray(item.imagePaths) ? item.imagePaths : []), ...(item.path ? [item.path] : [])].filter(Boolean);
+    const paths = [...new Set(rawPaths)];
     const count = paths.length;
     return {
-      label: active ? "Viewing images" : failed ? "Image view failed" : count === 1 ? "Viewed image" : "Viewed images",
+      label: active ? "Viewing images" : failed ? "Image view failed" : count === 1 ? "Viewed image" : count === 0 ? "Viewed image" : "Viewed images",
       detail: count === 1 ? paths[0] : count ? `${count} images` : "",
       category: "image",
       animation: "local-context",
@@ -310,13 +311,14 @@ export function summarizeActivity(item) {
   if (item.type === "reasoning") return { label: active ? "Thinking" : "Thought", detail: "", animation: "local-context", active, tone: failed ? "error" : active ? "active" : "success" };
   if (item.type === "mcpToolCall") {
     const detail = [item.server, item.tool].filter(Boolean).join(" · ") || item.type;
+    const mcpFailed = failed || (!active && Boolean(item.error));
     return {
-      label: active ? "Calling tool" : failed ? "Tool failed" : "Called tool",
+      label: active ? "Calling tool" : mcpFailed ? "Tool failed" : "Called tool",
       detail,
       category: "tool",
       animation: "local-context",
       active,
-      tone: failed ? "error" : active ? "active" : "success",
+      tone: mcpFailed ? "error" : active ? "active" : "success",
     };
   }
   return { label: active ? "Working" : failed ? "Tool failed" : "Completed", detail: item.tool || item.type || "", animation: "local-context", active, tone: failed ? "error" : active ? "active" : "success" };

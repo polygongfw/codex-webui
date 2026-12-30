@@ -323,29 +323,77 @@ export function parseRollout(text) {
   return state;
 }
 
-function initEntry(ino) {
-  return { offset: 0, ino, size: 0, mtimeMs: 0, remainder: "", decoder: new StringDecoder("utf8"), state: newState(), cachedSnapshot: null, cachedUsage: null };
+function splitCompleteUtf8(buffer) {
+  if (!buffer || !buffer.length) return { text: "", pending: Buffer.alloc(0) };
+  let cut = buffer.length;
+  // Walk backwards at most 3 bytes to find a potential incomplete trailing UTF-8 sequence.
+  let i = buffer.length - 1;
+  while (i >= 0 && i >= buffer.length - 4 && (buffer[i] & 0xc0) === 0x80) i -= 1;
+  if (i >= 0 && buffer[i] >= 0xc0) {
+    const lead = buffer[i];
+    const expected = (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+    if (buffer.length - i < expected) cut = i;
+  }
+  return {
+    text: cut > 0 ? buffer.subarray(0, cut).toString("utf8") : "",
+    pending: cut < buffer.length ? Buffer.from(buffer.subarray(cut)) : Buffer.alloc(0),
+  };
 }
 
-function finalizeEntryCaches(entry, changed) {
-  if (changed || !entry.cachedSnapshot) {
+function initEntry(ino) {
+  return {
+    offset: 0,
+    ino,
+    size: 0,
+    mtimeMs: 0,
+    remainder: "",
+    pendingUtf8: Buffer.alloc(0),
+    state: newState(),
+    snapshotDirty: true,
+    usageDirty: true,
+    cachedSnapshot: null,
+    cachedUsage: null,
+  };
+}
+
+function getSnapshot(entry) {
+  if (entry.snapshotDirty || !entry.cachedSnapshot) {
     entry.cachedSnapshot = {
       active: entry.state.active,
       lastEventAt: entry.state.lastEventAt,
       turn: entry.state.active && entry.state.turn ? structuredClone(entry.state.turn) : null,
     };
+    entry.snapshotDirty = false;
   }
-  if (changed || !entry.cachedUsage) {
+  return entry.cachedSnapshot;
+}
+
+function getUsage(entry) {
+  if (entry.usageDirty || !entry.cachedUsage) {
     entry.cachedUsage = {
       tokenUsage: entry.state.tokenUsage ? structuredClone(entry.state.tokenUsage) : null,
       turnUsage: Object.fromEntries(entry.state.turnUsage),
     };
+    entry.usageDirty = false;
   }
+  return entry.cachedUsage;
+}
+
+function applyChunkLines(state, remainder, text) {
+  const lines = (remainder + text).split("\n");
+  const nextRemainder = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    try { applyRolloutEvent(state, JSON.parse(line)); }
+    catch { /* Ignore malformed historical records. */ }
+  }
+  return nextRemainder;
 }
 
 export class LiveSessionStore {
   #entries = new Map();
   #pendingAsync = new Map();
+  #generation = 0;
 
   #touchEntry(path, entry) {
     this.#entries.delete(path);
@@ -366,114 +414,191 @@ export class LiveSessionStore {
       if (!entry || size < entry.offset || (entry.ino && ino && entry.ino !== ino)) {
         entry = initEntry(ino);
       }
-      let changed = false;
       if (size > entry.offset) {
-        changed = true;
         const buf = Buffer.alloc(Math.min(MAX_READ_CHUNK_BYTES, size - entry.offset));
         let offset = entry.offset;
-        let text = "";
-        // Read in bounded chunks and advance strictly by bytesRead.
+        let pendingUtf8 = entry.pendingUtf8;
+        let remainder = entry.remainder;
         while (offset < size) {
           const want = Math.min(buf.length, size - offset);
           const bytesRead = readSync(fd, buf, 0, want, offset);
           if (bytesRead <= 0) break;
           offset += bytesRead;
-          text += entry.decoder.write(buf.subarray(0, bytesRead));
+          const chunk = pendingUtf8.length ? Buffer.concat([pendingUtf8, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+          const decoded = splitCompleteUtf8(chunk);
+          pendingUtf8 = decoded.pending;
+          remainder = applyChunkLines(entry.state, remainder, decoded.text);
         }
         entry.offset = offset;
-        const lines = (entry.remainder + text).split("\n");
-        entry.remainder = lines.pop() || "";
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try { applyRolloutEvent(entry.state, JSON.parse(line)); }
-          catch { /* Ignore malformed historical records. */ }
-        }
+        entry.pendingUtf8 = pendingUtf8;
+        entry.remainder = remainder;
+        entry.snapshotDirty = true;
+        entry.usageDirty = true;
       }
       entry.ino = ino;
       entry.size = size;
       entry.mtimeMs = mtimeMs;
-      finalizeEntryCaches(entry, changed);
       this.#touchEntry(path, entry);
       return entry;
     } finally { closeSync(fd); }
   }
 
-  async #syncAsync(path) {
+  async #readUsageAsyncInternal(path, gen, attempt = 0) {
+    const fh = await open(path, "r");
+    try {
+      const st = await fh.stat();
+      const size = st.size;
+      const ino = st.ino;
+      const mtimeMs = st.mtimeMs;
+      const existing = this.#entries.get(path);
+      if (existing && size === existing.offset && (!existing.ino || !ino || existing.ino === ino)) {
+        this.#touchEntry(path, existing);
+        return getUsage(existing);
+      }
+      const canAppend = Boolean(existing && size > existing.offset && (!existing.ino || !ino || existing.ino === ino));
+      const startOffset = canAppend ? existing.offset : 0;
+      let offset = startOffset;
+      let pendingUtf8 = canAppend ? Buffer.from(existing.pendingUtf8) : Buffer.alloc(0);
+      let remainder = canAppend ? existing.remainder : "";
+      const stagedLines = canAppend ? [] : null;
+      const workingState = canAppend ? null : newState();
+      if (size > offset) {
+        const buf = Buffer.alloc(Math.min(MAX_READ_CHUNK_BYTES, size - offset));
+        while (offset < size) {
+          if (gen !== this.#generation) return null;
+          const want = Math.min(buf.length, size - offset);
+          const { bytesRead } = await fh.read(buf, 0, want, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+          const chunk = pendingUtf8.length ? Buffer.concat([pendingUtf8, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+          const decoded = splitCompleteUtf8(chunk);
+          pendingUtf8 = decoded.pending;
+          if (workingState) {
+            remainder = applyChunkLines(workingState, remainder, decoded.text);
+          } else {
+            const lines = (remainder + decoded.text).split("\n");
+            remainder = lines.pop() || "";
+            // If incremental append is huge (>4k lines), restart async from offset 0 onto local state to avoid unbounded buffering.
+            if (stagedLines.length + lines.length > 4000) {
+              await fh.close();
+              return this.#readUsageAsyncFull(path, gen);
+            }
+            for (const line of lines) if (line.trim()) stagedLines.push(line);
+          }
+          if (offset < size) await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+      if (gen !== this.#generation) return null;
+      const latest = this.#entries.get(path);
+      if (workingState) {
+        if (latest && latest.ino === ino && latest.offset >= offset) {
+          return getUsage(latest);
+        }
+        const fresh = {
+          offset,
+          ino,
+          size,
+          mtimeMs,
+          remainder,
+          pendingUtf8,
+          state: workingState,
+          snapshotDirty: true,
+          usageDirty: true,
+          cachedSnapshot: null,
+          cachedUsage: null,
+        };
+        this.#touchEntry(path, fresh);
+        return getUsage(fresh);
+      }
+      if (!latest || latest.ino !== ino || latest.offset !== startOffset) {
+        if (attempt < 1) {
+          await fh.close();
+          return this.#readUsageAsyncFull(path, gen);
+        }
+        return latest ? getUsage(latest) : getUsage(initEntry(ino));
+      }
+      for (const line of stagedLines) {
+        try { applyRolloutEvent(latest.state, JSON.parse(line)); }
+        catch { /* Ignore malformed historical records. */ }
+      }
+      latest.offset = offset;
+      latest.pendingUtf8 = pendingUtf8;
+      latest.remainder = remainder;
+      latest.size = size;
+      latest.mtimeMs = mtimeMs;
+      latest.snapshotDirty = true;
+      latest.usageDirty = true;
+      this.#touchEntry(path, latest);
+      return getUsage(latest);
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  }
+
+  async #readUsageAsyncFull(path, gen) {
+    const fh = await open(path, "r");
+    try {
+      const st = await fh.stat();
+      const size = st.size;
+      const ino = st.ino;
+      const mtimeMs = st.mtimeMs;
+      const workingState = newState();
+      let offset = 0;
+      let pendingUtf8 = Buffer.alloc(0);
+      let remainder = "";
+      if (size > 0) {
+        const buf = Buffer.alloc(Math.min(MAX_READ_CHUNK_BYTES, size));
+        while (offset < size) {
+          if (gen !== this.#generation) return null;
+          const want = Math.min(buf.length, size - offset);
+          const { bytesRead } = await fh.read(buf, 0, want, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+          const chunk = pendingUtf8.length ? Buffer.concat([pendingUtf8, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+          const decoded = splitCompleteUtf8(chunk);
+          pendingUtf8 = decoded.pending;
+          remainder = applyChunkLines(workingState, remainder, decoded.text);
+          if (offset < size) await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+      if (gen !== this.#generation) return getUsage({ ...initEntry(ino), state: workingState });
+      const latest = this.#entries.get(path);
+      if (latest && latest.ino === ino && latest.offset >= offset) {
+        return getUsage(latest);
+      }
+      const entry = {
+        offset,
+        ino,
+        size,
+        mtimeMs,
+        remainder,
+        pendingUtf8,
+        state: workingState,
+        snapshotDirty: true,
+        usageDirty: true,
+        cachedSnapshot: null,
+        cachedUsage: null,
+      };
+      this.#touchEntry(path, entry);
+      return getUsage(entry);
+    } finally {
+      await fh.close().catch(() => {});
+    }
+  }
+
+  read(path) {
+    return getSnapshot(this.#sync(path));
+  }
+
+  readUsage(path) {
+    return getUsage(this.#sync(path));
+  }
+
+  async readUsageAsync(path) {
     const existingPending = this.#pendingAsync.get(path);
     if (existingPending) return existingPending;
-    const task = (async () => {
-      const fh = await open(path, "r");
-      try {
-        const st = await fh.stat();
-        const size = st.size;
-        const ino = st.ino;
-        const mtimeMs = st.mtimeMs;
-        let entry = this.#entries.get(path);
-        if (entry && size === entry.offset && (!entry.ino || !ino || entry.ino === ino) && entry.cachedUsage) {
-          this.#touchEntry(path, entry);
-          return entry;
-        }
-        // Build incrementally on a local working state when starting from scratch or after truncation/inode swap;
-        // yield between chunks so large rollouts do not block the event loop.
-        const startOffset = (entry && size >= entry.offset && (!entry.ino || !ino || entry.ino === ino)) ? entry.offset : 0;
-        const decoder = startOffset === 0 ? new StringDecoder("utf8") : entry.decoder;
-        let remainder = startOffset === 0 ? "" : entry.remainder;
-        const workingState = startOffset === 0 ? newState() : null;
-        let offset = startOffset;
-        let changed = false;
-        const pendingLines = [];
-        if (size > offset) {
-          changed = true;
-          const buf = Buffer.alloc(Math.min(MAX_READ_CHUNK_BYTES, size - offset));
-          while (offset < size) {
-            const want = Math.min(buf.length, size - offset);
-            const { bytesRead } = await fh.read(buf, 0, want, offset);
-            if (bytesRead <= 0) break;
-            offset += bytesRead;
-            const text = decoder.write(buf.subarray(0, bytesRead));
-            const lines = (remainder + text).split("\n");
-            remainder = lines.pop() || "";
-            if (workingState) {
-              for (const line of lines) {
-                if (!line.trim()) continue;
-                try { applyRolloutEvent(workingState, JSON.parse(line)); }
-                catch { /* Ignore malformed historical records. */ }
-              }
-            } else {
-              for (const line of lines) if (line.trim()) pendingLines.push(line);
-            }
-            if (offset < size) await new Promise((resolve) => setImmediate(resolve));
-          }
-        }
-        // Re-check if a concurrent sync read already advanced this path.
-        const latest = this.#entries.get(path);
-        if (workingState) {
-          if (latest && latest.ino === ino && latest.offset >= offset && latest.cachedUsage) {
-            return latest;
-          }
-          entry = { offset, ino, size, mtimeMs, remainder, decoder, state: workingState, cachedSnapshot: null, cachedUsage: null };
-          finalizeEntryCaches(entry, true);
-          this.#touchEntry(path, entry);
-          return entry;
-        }
-        if (!latest || latest.ino !== ino || latest.offset !== startOffset) {
-          return this.#sync(path);
-        }
-        latest.offset = offset;
-        latest.remainder = remainder;
-        latest.size = size;
-        latest.mtimeMs = mtimeMs;
-        for (const line of pendingLines) {
-          try { applyRolloutEvent(latest.state, JSON.parse(line)); }
-          catch { /* Ignore malformed historical records. */ }
-        }
-        finalizeEntryCaches(latest, changed);
-        this.#touchEntry(path, latest);
-        return latest;
-      } finally {
-        await fh.close();
-      }
-    })();
+    const gen = this.#generation;
+    const task = this.#readUsageAsyncInternal(path, gen).then((usage) => usage ?? { tokenUsage: null, turnUsage: {} });
     this.#pendingAsync.set(path, task);
     try {
       return await task;
@@ -482,19 +607,8 @@ export class LiveSessionStore {
     }
   }
 
-  read(path) {
-    return this.#sync(path).cachedSnapshot;
-  }
-
-  readUsage(path) {
-    return this.#sync(path).cachedUsage;
-  }
-
-  async readUsageAsync(path) {
-    return (await this.#syncAsync(path)).cachedUsage;
-  }
-
   clear() {
+    this.#generation += 1;
     this.#entries.clear();
     this.#pendingAsync.clear();
   }

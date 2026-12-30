@@ -223,4 +223,28 @@ describe("Desktop-style live session reader", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves split multibyte UTF-8 across chunk boundaries and concurrent sync/async reads", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-utf8-async-"));
+    const path = join(dir, "rollout.jsonl");
+    const store = new LiveSessionStore();
+    try {
+      const padding = "x".repeat(2 * 1024 * 1024 - 120);
+      // Place a 3-byte UTF-8 char ("中") right across the 2 MiB chunk boundary.
+      const prefix = line("event_msg", { type: "task_started", turn_id: "tu", started_at: 1 });
+      const msg1 = JSON.stringify({ timestamp: "2026-08-11T06:26:25.000Z", type: "event_msg", payload: { type: "user_message", message: padding + "中文测试" } }) + "\n";
+      const tokenLine = line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 700, cached_input_tokens: 500, output_tokens: 100, total_tokens: 800 }, last_token_usage: { input_tokens: 700, cached_input_tokens: 500, output_tokens: 100, total_tokens: 800 }, model_context_window: 8000 } });
+      writeFileSync(path, prefix + msg1 + tokenLine);
+      const asyncP = store.readUsageAsync(path);
+      const syncSnap = store.read(path);
+      const asyncUsage = await asyncP;
+      expect(syncSnap.active).toBe(true);
+      expect(asyncUsage.turnUsage.tu.totalTokens).toBe(800);
+      expect(asyncUsage).toEqual(store.readUsage(path));
+      store.clear();
+      expect((await store.readUsageAsync(path)).turnUsage.tu.totalTokens).toBe(800);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

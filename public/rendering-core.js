@@ -82,24 +82,48 @@ export function parseCodexThreadLink(href = "") {
 
 export function splitUserMessageLinks(text = "") {
   const source = String(text || "");
-  const parts = [];
-  const pattern = /\[([^\]\r\n]+)\]\((codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^)\s]*)?)\)|(codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63})/gi;
-  let last = 0;
-  let match;
-  while ((match = pattern.exec(source))) {
-    if (match.index > last) parts.push({ type: "text", value: source.slice(last, match.index) });
-    if (match[1] && match[2]) {
-      const threadId = parseCodexThreadLink(match[2]);
-      if (threadId) parts.push({ type: "thread", label: match[1], threadId });
-      else parts.push({ type: "text", value: match[0] });
-    } else if (match[3]) {
-      const threadId = parseCodexThreadLink(match[3]);
-      if (threadId) parts.push({ type: "thread", label: match[3], threadId });
-      else parts.push({ type: "text", value: match[0] });
-    }
-    last = pattern.lastIndex;
+  if (!source.includes("codex://threads/")) return source ? [{ type: "text", value: source }] : [];
+  // Split around fenced/inline code spans first so literal examples stay plain text.
+  const segments = [];
+  const codeRe = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`+[^`\n]*?`+)/g;
+  let lastSeg = 0;
+  let cm;
+  while ((cm = codeRe.exec(source))) {
+    if (cm.index > lastSeg) segments.push({ code: false, value: source.slice(lastSeg, cm.index) });
+    segments.push({ code: true, value: cm[0] });
+    lastSeg = codeRe.lastIndex;
   }
-  if (last < source.length) parts.push({ type: "text", value: source.slice(last) });
+  if (lastSeg < source.length) segments.push({ code: false, value: source.slice(lastSeg) });
+
+  const parts = [];
+  const pushText = (v) => {
+    if (!v) return;
+    if (parts.length && parts[parts.length - 1].type === "text") parts[parts.length - 1].value += v;
+    else parts.push({ type: "text", value: v });
+  };
+  // Non-backtracking label class [^\]\[\r\n]+ prevents O(n^2) scans on long runs of '['.
+  const pattern = /\[([^\]\[\r\n]+)\]\((codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^)\s]*)?)\)|(^|[\s([>"'])(codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63})(?![A-Za-z0-9_-])/gi;
+  for (const seg of segments) {
+    if (seg.code) { pushText(seg.value); continue; }
+    let last = 0;
+    let match;
+    pattern.lastIndex = 0;
+    while ((match = pattern.exec(seg.value))) {
+      if (match.index > last) pushText(seg.value.slice(last, match.index));
+      if (match[1] && match[2]) {
+        const threadId = parseCodexThreadLink(match[2]);
+        if (threadId) parts.push({ type: "thread", label: match[1], threadId });
+        else pushText(match[0]);
+      } else if (match[4]) {
+        pushText(match[3] || "");
+        const threadId = parseCodexThreadLink(match[4]);
+        if (threadId) parts.push({ type: "thread", label: match[4], threadId });
+        else pushText(match[4]);
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < seg.value.length) pushText(seg.value.slice(last));
+  }
   return parts;
 }
 
@@ -208,7 +232,9 @@ function renderLinks(html, cwd) {
     if (!href) return match;
     const threadId = parseCodexThreadLink(href);
     if (threadId) {
-      return `<a class="codex-thread-link" href="#codex-thread" data-codex-thread="${escapeHtml(threadId)}">${label}</a>`;
+      // Avoid nesting interactive <button class="message-image-button"> inside <a>.
+      const safeLabel = label.replace(/<button\b[^>]*class="message-image-button[^"]*"[^>]*>([\s\S]*?)<\/button>/gi, "$1");
+      return `<a class="codex-thread-link" href="#codex-thread" data-codex-thread="${escapeHtml(threadId)}">${safeLabel}</a>`;
     }
     const reference = parseFileReference(href, { alreadyDecoded: true });
     if (reference) return renderFileReference(reference, label, cwd);
@@ -240,9 +266,11 @@ function renderFileReference(reference, label, cwd) {
 
 function protectLocalProtocolLinks(html) {
   const references = [];
-  const protectedHtml = html.replace(/\bhref=("|')((?:file|sandbox):[^"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^"']*)?)\1/gi, (_, quote, href) => {
+  const protectedHtml = html.replace(/\bhref=(?:("|')((?:file|sandbox):[^"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^"']*)?)\1|((?:file|sandbox):[^\s>"']+|codex:\/\/threads\/[A-Za-z0-9][A-Za-z0-9_-]{7,63}(?:[/?#][^\s>"']*)?))/gi, (_, quote, quotedHref, bareHref) => {
+    const href = quotedHref ?? bareHref;
+    const q = quote || '"';
     const index = references.push(href) - 1;
-    return `href=${quote}#codex-local-reference-${index}${quote}`;
+    return `href=${q}#codex-local-reference-${index}${q}`;
   });
   return {
     html: protectedHtml,

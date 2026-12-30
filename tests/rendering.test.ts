@@ -199,5 +199,19 @@ describe("assistant Markdown and LaTeX rendering", () => {
       { type: "thread", label: "prev", threadId: id },
       { type: "text", value: " now" },
     ]);
+    // Literal code spans, mid-word prefixes, and overlong IDs must stay plain text.
+    expect(splitUserMessageLinks(`Keep \`codex://threads/${id}\` literal`)).toEqual([
+      { type: "text", value: `Keep \`codex://threads/${id}\` literal` },
+    ]);
+    expect(splitUserMessageLinks(`xcodex://threads/${id}`)).toEqual([
+      { type: "text", value: `xcodex://threads/${id}` },
+    ]);
+    expect(splitUserMessageLinks(`codex://threads/${"a".repeat(70)}`)).toEqual([
+      { type: "text", value: `codex://threads/${"a".repeat(70)}` },
+    ]);
+    // Guard against O(n^2) backtracking on long runs of '['.
+    const t0 = performance.now();
+    splitUserMessageLinks("[".repeat(30000) + `a](codex://threads/${id}`);
+    expect(performance.now() - t0).toBeLessThan(150);
   });
 });

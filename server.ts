@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { statSync, createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open as openFile, readdir, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open as openFile, readdir, realpath as realpathAsync, rm, stat } from "node:fs/promises";
 import { join, relative, resolve, extname, basename, isAbsolute, sep } from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -129,7 +129,56 @@ const proxiedProjectRoots = [...new Set([defaultCwd, ...extraAllowedRoots])];
 const proxiedWorkspaceRoots = proxiedProjectRoots;
 const posixTmpRoots = process.platform === "win32" ? [resolve(tmpdir())] : [resolve(tmpdir()), resolve("/tmp")];
 const imageRoots = [...new Set([...workspaceRoots, uploadRoot, ...posixTmpRoots])];
-const proxiedImageRoots = [...new Set([...proxiedProjectRoots, uploadRoot, ...posixTmpRoots])];
+const proxiedImageRoots = [...new Set([...proxiedProjectRoots, uploadRoot])];
+const allowedCodexImagePaths = new Set<string>();
+const MAX_ALLOWED_CODEX_IMAGES = 1000;
+function recordAllowedCodexImagePath(rawPath: unknown) {
+  if (typeof rawPath !== "string") return;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.length > 8192 || trimmed.includes("\0")) return;
+  try {
+    let cleaned = trimmed.replace(/^file:\/\//i, "").replace(/^sandbox:/i, "");
+    if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) cleaned = cleaned.slice(1);
+    const resolved = resolve(cleaned);
+    if (!/\.(?:avif|bmp|gif|jpe?g|png|webp)$/i.test(resolved)) return;
+    let canonical = resolved;
+    try { canonical = realPath(resolved); } catch { return; }
+    const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+    allowedCodexImagePaths.delete(key);
+    allowedCodexImagePaths.add(key);
+    while (allowedCodexImagePaths.size > MAX_ALLOWED_CODEX_IMAGES) {
+      allowedCodexImagePaths.delete(allowedCodexImagePaths.values().next().value!);
+    }
+  } catch {}
+}
+function recordAllowedImagesFromItem(item: any) {
+  if (!item || typeof item !== "object") return;
+  if (item.type === "imageView") {
+    if (Array.isArray(item.imagePaths)) for (const p of item.imagePaths) recordAllowedCodexImagePath(p);
+    recordAllowedCodexImagePath(item.path);
+  } else if (item.type === "imageGeneration") {
+    recordAllowedCodexImagePath(item.path || item.src);
+  }
+  if (Array.isArray(item.content)) {
+    for (const part of item.content) {
+      if (!part || typeof part !== "object") continue;
+      if (/image/i.test(String(part.type || ""))) {
+        recordAllowedCodexImagePath(part.path || part.imagePath || part.url || part.imageUrl || part.image_url?.url);
+      }
+    }
+  }
+}
+function recordAllowedImagesFromRpc(result: any) {
+  const turns = [
+    ...(Array.isArray(result?.thread?.turns) ? result.thread.turns : []),
+    ...(Array.isArray(result?.data) ? result.data : []),
+    ...(result?.turn ? [result.turn] : []),
+  ];
+  for (const turn of turns) {
+    if (!Array.isArray(turn?.items)) continue;
+    for (const item of turn.items) recordAllowedImagesFromItem(item);
+  }
+}
 const fileRoots = [...new Set([...workspaceRoots, uploadRoot, ...posixTmpRoots])];
 const proxiedFileRoots = [...new Set([...proxiedProjectRoots, uploadRoot])];
 const reviewRoots = [resolve(configuredReviewRoot || defaultCwd)];
@@ -349,7 +398,13 @@ function handleCodex(message: any) {
     if (message.method === "item/completed" && message.params?.item?.type === "fileChange") {
       recordFileChangeDiff({ ...message.params, changes: message.params.item.changes });
     }
-    if (message.method === "turn/completed") notifyNtfyTurnCompleted(message.params || {});
+    if ((message.method === "item/completed" || message.method === "item/started") && message.params?.item) {
+      recordAllowedImagesFromItem(message.params.item);
+    }
+    if (message.method === "turn/completed") {
+      recordAllowedImagesFromRpc(message.params);
+      notifyNtfyTurnCompleted(message.params || {});
+    }
     broadcast({ type: "codex/notification", payload: message });
   }
 }
@@ -430,11 +485,23 @@ async function readThreadUsage(threadId: unknown) {
 }
 
 const THREAD_SEARCH_MAX_FILES = 200;
+const THREAD_SEARCH_MAX_DIRS = 500;
 const THREAD_SEARCH_MAX_MATCHES = 50;
 const THREAD_SEARCH_MAX_BYTES_PER_FILE = 6 * 1024 * 1024;
+const THREAD_SEARCH_MAX_LINE_BYTES = 2 * 1024 * 1024;
 const THREAD_SEARCH_CHUNK_BYTES = 512 * 1024;
 const THREAD_SEARCH_BUDGET_MS = 2500;
+const THREAD_SEARCH_MAX_CONCURRENT = 2;
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+let activeThreadSearches = 0;
 const THREAD_FILENAME_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+const SYNTHETIC_USER_PREFIX_RE = /^(?:<(?:permissions|environment_context|collaboration_mode|skills_instructions|user_instructions|workspace_roots|recommended_skills|tool_list)\b|#\s*AGENTS\.md instructions)/i;
+
+function isInsideCanonicalRoot(candidate: string, canonRoot: string) {
+  const a = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const b = process.platform === "win32" ? canonRoot.toLowerCase() : canonRoot;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
+}
 
 function extractSearchTextParts(content: unknown): string {
   if (typeof content === "string") return content;
@@ -449,26 +516,34 @@ function extractSearchTextParts(content: unknown): string {
   return parts.join("\n");
 }
 
-function makeSearchSnippet(text: string, index: number, needleLen: number): string {
+function makeSearchSnippet(text: string, needleLower: string): string | null {
+  // Walk codepoints safely so Unicode case folding length changes do not skew snippet offsets.
+  const idx = text.toLowerCase().indexOf(needleLower);
+  if (idx < 0) return null;
   const collapsed = text.replace(/\s+/g, " ");
-  const before = text.slice(0, index).replace(/\s+/g, " ").length;
+  const before = text.slice(0, Math.min(idx, text.length)).replace(/\s+/g, " ").length;
   const start = Math.max(0, before - 34);
-  const end = Math.min(collapsed.length, before + Math.max(needleLen, 1) + 56);
+  const end = Math.min(collapsed.length, before + Math.max(needleLower.length, 1) + 56);
   return `${start > 0 ? "…" : ""}${collapsed.slice(start, end).trim()}${end < collapsed.length ? "…" : ""}`;
 }
 
-async function collectRolloutFiles(root: string, deadline: number): Promise<Array<{ path: string; rel: string; mtimeMs: number }>> {
+async function collectRolloutFiles(root: string, deadline: number, signal?: AbortSignal): Promise<{ files: Array<{ path: string; rel: string; mtimeMs: number }>; truncated: boolean }> {
   const files: Array<{ path: string; rel: string; mtimeMs: number }> = [];
   const stack: string[] = [root];
-  while (stack.length && Date.now() < deadline && files.length < THREAD_SEARCH_MAX_FILES * 4) {
+  let visitedDirs = 0;
+  let truncated = false;
+  while (stack.length) {
+    if (signal?.aborted || Date.now() >= deadline || visitedDirs >= THREAD_SEARCH_MAX_DIRS) { truncated = true; break; }
     const dir = stack.pop()!;
+    visitedDirs += 1;
     let entries;
     try { entries = await readdir(dir, { withFileTypes: true }); } catch { continue; }
+    const subdirs: string[] = [];
     for (const ent of entries) {
       if (ent.isSymbolicLink()) continue;
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
-        stack.push(full);
+        subdirs.push(full);
       } else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
         try {
           const st = await lstat(full);
@@ -477,32 +552,43 @@ async function collectRolloutFiles(root: string, deadline: number): Promise<Arra
         } catch {}
       }
     }
+    // Push ascending so stack.pop() visits newest YYYY/MM/DD directories first.
+    subdirs.sort((a, b) => a.localeCompare(b));
+    for (const sd of subdirs) stack.push(sd);
+    if (files.length >= THREAD_SEARCH_MAX_FILES * 4) { truncated = true; break; }
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return files.slice(0, THREAD_SEARCH_MAX_FILES);
+  if (files.length > THREAD_SEARCH_MAX_FILES) truncated = true;
+  return { files: files.slice(0, THREAD_SEARCH_MAX_FILES), truncated };
 }
 
-async function searchRolloutFile(fullPath: string, filename: string, needleLower: string): Promise<{ id: string; snippet: string; role: string } | null> {
+async function searchRolloutFile(fullPath: string, filename: string, needleLower: string, deadline: number, signal?: AbortSignal): Promise<{ id: string; snippet: string; role: string } | null> {
   const fh = await openFile(fullPath, "r");
   let threadId = filename.match(THREAD_FILENAME_UUID_RE)?.[1] || "";
   try {
     const st = await fh.stat();
     const limit = Math.min(st.size, THREAD_SEARCH_MAX_BYTES_PER_FILE);
+    const hitEof = limit === st.size;
     const buf = Buffer.alloc(Math.min(THREAD_SEARCH_CHUNK_BYTES, Math.max(limit, 1)));
     let offset = 0;
-    let remainder = "";
-    const decoder = new StringDecoder("utf8");
-    const checkLine = (line: string): { id: string; snippet: string; role: string } | null => {
-      if (!line) return null;
+    let lineBuf: Buffer = Buffer.alloc(0);
+    let droppingOversizedLine = false;
+    const checkLine = (raw: Buffer): { id: string; snippet: string; role: string } | null => {
+      if (!raw.length) return null;
+      const line = raw.toString("utf8");
       if (!threadId && line.includes('"session_meta"')) {
         try {
           const parsed = JSON.parse(line);
-          if (parsed?.type === "session_meta" && typeof parsed?.payload?.id === "string") threadId = parsed.payload.id;
+          if (parsed?.type === "session_meta" && typeof parsed?.payload?.id === "string") {
+            threadId = parsed.payload.id;
+            return null;
+          }
         } catch {}
-        return null;
       }
-      if (!line.toLowerCase().includes(needleLower)) return null;
+      if (!threadId) return null;
+      // Fast fixed-string filters BEFORE allocating line.toLowerCase().
       if (!line.includes('"user_message"') && !line.includes('"UserMessage"') && !line.includes('"message"')) return null;
+      if (!line.toLowerCase().includes(needleLower)) return null;
       let parsed: any;
       try { parsed = JSON.parse(line); } catch { return null; }
       let text = "";
@@ -513,67 +599,98 @@ async function searchRolloutFile(fullPath: string, filename: string, needleLower
       } else if (parsed?.type === "event_msg" && parsed.payload?.type === "item_completed" && parsed.payload?.item?.type === "UserMessage") {
         text = extractSearchTextParts(parsed.payload.item.content);
         role = "user";
-      } else if (parsed?.type === "response_item" && parsed.payload?.type === "message" && (parsed.payload.role === "user" || parsed.payload.role === "assistant")) {
+      } else if (parsed?.type === "response_item" && parsed.payload?.type === "message" && parsed.payload.role === "assistant") {
         text = extractSearchTextParts(parsed.payload.content);
-        role = parsed.payload.role;
+        role = "assistant";
+      } else if (parsed?.type === "response_item" && parsed.payload?.type === "message" && parsed.payload.role === "user") {
+        text = extractSearchTextParts(parsed.payload.content);
+        if (SYNTHETIC_USER_PREFIX_RE.test(text.trimStart())) return null;
+        role = "user";
       }
       if (!text) return null;
-      const trimmedHead = text.trimStart();
-      if (role === "user" && /^(?:<(?:permissions|environment_context|collaboration_mode|skills_instructions|user_instructions|workspace_roots|recommended_skills|tool_list)\b|#\s*AGENTS\.md instructions)/i.test(trimmedHead)) {
-        return null;
-      }
-      const idx = text.toLowerCase().indexOf(needleLower);
-      if (idx >= 0 && threadId) {
-        return { id: threadId, snippet: makeSearchSnippet(text, idx, needleLower.length), role };
-      }
-      return null;
+      const snippet = makeSearchSnippet(text, needleLower);
+      return snippet ? { id: threadId, snippet, role } : null;
     };
     while (offset < limit) {
+      if (signal?.aborted || Date.now() >= deadline) return null;
       const want = Math.min(buf.length, limit - offset);
       const { bytesRead } = await fh.read(buf, 0, want, offset);
       if (bytesRead <= 0) break;
       offset += bytesRead;
-      const lines = (remainder + decoder.write(buf.subarray(0, bytesRead))).split("\n");
-      remainder = lines.pop() || "";
-      for (const line of lines) {
-        const hit = checkLine(line);
-        if (hit) return hit;
+      let start = 0;
+      const slice = buf.subarray(0, bytesRead);
+      while (start < slice.length) {
+        const nl = slice.indexOf(0x0a, start);
+        if (nl < 0) {
+          if (!droppingOversizedLine) {
+            const tailPart = slice.subarray(start);
+            if (lineBuf.length + tailPart.length > THREAD_SEARCH_MAX_LINE_BYTES) {
+              lineBuf = Buffer.alloc(0);
+              droppingOversizedLine = true;
+            } else {
+              lineBuf = lineBuf.length ? Buffer.concat([lineBuf, tailPart]) : Buffer.from(tailPart);
+            }
+          }
+          break;
+        }
+        if (!droppingOversizedLine) {
+          const piece = slice.subarray(start, nl);
+          const fullLine = lineBuf.length ? Buffer.concat([lineBuf, piece]) : piece;
+          lineBuf = Buffer.alloc(0);
+          const hit = checkLine(fullLine);
+          if (hit) return hit;
+        } else {
+          droppingOversizedLine = false;
+        }
+        start = nl + 1;
       }
+      if (offset < limit) await new Promise((r) => setImmediate(r));
     }
-    const tail = remainder + decoder.end();
-    if (tail) return checkLine(tail);
+    if (hitEof && !droppingOversizedLine && lineBuf.length) return checkLine(lineBuf);
     return null;
   } finally {
-    await fh.close();
+    await fh.close().catch(() => {});
   }
 }
 
-async function searchThreadRollouts(rawQuery: string) {
-  const query = String(rawQuery || "").trim().slice(0, 120);
-  if (!query) return { query: "", matches: [], truncated: false };
-  const deadline = Date.now() + THREAD_SEARCH_BUDGET_MS;
-  let canonRoot = resolve(codexSessionsRoot);
-  try { canonRoot = realPath(canonRoot); } catch { return { query, matches: [], truncated: false }; }
-  const files = await collectRolloutFiles(canonRoot, deadline);
-  const needleLower = query.toLowerCase();
-  const matches: Array<{ id: string; snippet: string; role: string }> = [];
-  const seenIds = new Set<string>();
-  let truncated = false;
-  for (let i = 0; i < files.length; i += 1) {
-    if (Date.now() >= deadline || matches.length >= THREAD_SEARCH_MAX_MATCHES) { truncated = true; break; }
-    const file = files[i];
-    const safePath = resolveSafeRegularFile(canonRoot, file.rel);
-    if (!safePath) continue;
-    try {
-      const hit = await searchRolloutFile(safePath, basename(safePath), needleLower);
-      if (hit && !seenIds.has(hit.id)) {
-        seenIds.add(hit.id);
-        matches.push(hit);
-      }
-    } catch {}
-    if (i % 4 === 3) await new Promise((r) => setImmediate(r));
+async function searchThreadRollouts(rawQuery: string, signal?: AbortSignal) {
+  const query = Array.from(String(rawQuery || "").trim()).slice(0, 120).join("");
+  const minLen = CJK_CHAR_RE.test(query) ? 1 : 2;
+  if (query.length < minLen) return { query, matches: [], truncated: false };
+  if (activeThreadSearches >= THREAD_SEARCH_MAX_CONCURRENT) {
+    throw Object.assign(new Error("Search busy, try again"), { code: "SEARCH_BUSY" });
   }
-  return { query, matches, truncated };
+  activeThreadSearches += 1;
+  try {
+    const deadline = Date.now() + THREAD_SEARCH_BUDGET_MS;
+    let canonRoot = resolve(codexSessionsRoot);
+    try { canonRoot = await realpathAsync(canonRoot); } catch { return { query, matches: [], truncated: false }; }
+    const { files, truncated: collectTruncated } = await collectRolloutFiles(canonRoot, deadline, signal);
+    const needleLower = query.toLowerCase();
+    const matches: Array<{ id: string; snippet: string; role: string }> = [];
+    const seenIds = new Set<string>();
+    let truncated = collectTruncated;
+    for (let i = 0; i < files.length; i += 1) {
+      if (signal?.aborted) break;
+      if (Date.now() >= deadline || matches.length >= THREAD_SEARCH_MAX_MATCHES) { truncated = true; break; }
+      const file = files[i];
+      try {
+        const meta = await lstat(file.path);
+        if (meta.isSymbolicLink() || !meta.isFile()) continue;
+        const safePath = await realpathAsync(file.path);
+        if (!isInsideCanonicalRoot(safePath, canonRoot)) continue;
+        const hit = await searchRolloutFile(safePath, basename(safePath), needleLower, deadline, signal);
+        if (hit && !seenIds.has(hit.id)) {
+          seenIds.add(hit.id);
+          matches.push(hit);
+        }
+      } catch {}
+      await new Promise((r) => setImmediate(r));
+    }
+    return { query, matches, truncated };
+  } finally {
+    activeThreadSearches = Math.max(0, activeThreadSearches - 1);
+  }
 }
 
 const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -599,12 +716,55 @@ function validateProxiedRpcParams(method: string, params: any) {
   params.cwd = resolveBrowsePath(params.cwd, workspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
 }
 
+function sanitizeMcpErrorText(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  return raw
+    .replace(/Bearer\s+[^\s"']+/gi, "Bearer [redacted]")
+    .replace(/([?&](?:token|api[_-]?key|secret|password|key)=)[^&\s"']+/gi, "$1[redacted]")
+    .slice(0, 260);
+}
+
+function projectMcpServerStatusResult(result: any) {
+  const data = Array.isArray(result?.data) ? result.data : [];
+  return {
+    data: data.map((s: any) => ({
+      name: typeof s?.name === "string" ? s.name : "MCP",
+      serverInfo: s?.serverInfo && typeof s.serverInfo === "object"
+        ? {
+            title: typeof s.serverInfo.title === "string" ? s.serverInfo.title : null,
+            version: typeof s.serverInfo.version === "string" ? s.serverInfo.version : null,
+          }
+        : null,
+      runtimeStatus: typeof s?.runtimeStatus === "string" ? s.runtimeStatus : null,
+      authStatus: typeof s?.authStatus === "string" ? s.authStatus : "unknown",
+      toolCount: s?.tools && typeof s.tools === "object" ? Object.keys(s.tools).length : (Number.isInteger(s?.toolCount) ? s.toolCount : 0),
+      toolsError: sanitizeMcpErrorText(s?.toolsError),
+    })),
+    nextCursor: typeof result?.nextCursor === "string" ? result.nextCursor : null,
+  };
+}
+
 async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) {
   const id = message?.id;
   if (message?.type === "rpc") {
     try {
       if (!isAllowedBrowserRpcMethod(message.method)) throw new Error("RPC method is not available to browser clients");
-      const params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? { ...message.params } : {};
+      let params = message.params && typeof message.params === "object" && !Array.isArray(message.params) ? { ...message.params } : {};
+      if (message.method === "thread/name/set") {
+        if (typeof params.threadId !== "string" || !params.threadId.trim()) throw new Error("Invalid thread id");
+        const cleanName = String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 110);
+        if (!cleanName) throw new Error("Invalid chat title");
+        params = { threadId: params.threadId.trim(), name: cleanName };
+      } else if (message.method === "thread/compact/start") {
+        if (typeof params.threadId !== "string" || !params.threadId.trim()) throw new Error("Invalid thread id");
+        params = { threadId: params.threadId.trim() };
+      } else if (message.method === "mcpServerStatus/list") {
+        params = {
+          detail: "toolsAndAuthOnly",
+          ...(typeof params.threadId === "string" && params.threadId.trim() ? { threadId: params.threadId.trim() } : {}),
+          ...(typeof params.cursor === "string" && params.cursor ? { cursor: params.cursor } : {}),
+        };
+      }
       if (isProxied) validateProxiedRpcParams(message.method, params);
       const result = message.method === "host/thread/live"
         ? await readLiveThread(params.threadId)
@@ -619,6 +779,10 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
         }
         recordThreadPathsFromRpc(result);
         recordReviewDiffsFromRpc(message.method, params, result);
+        recordAllowedImagesFromRpc(result);
+        if (message.method === "mcpServerStatus/list") {
+          return { type: "rpc/result", id, result: projectMcpServerStatusResult(result) };
+        }
       }
       return { type: "rpc/result", id, result };
     } catch (error) {
@@ -803,13 +967,15 @@ const APP_CSP = [
 ].join("; ");
 
 function sendJson(res: ServerResponse, status: number, payload: unknown, extraHeaders: Record<string, string> = {}) {
+  const body = JSON.stringify(payload);
   res.writeHead(status, {
     ...SECURITY_HEADERS,
     "content-type": "application/json; charset=utf-8",
+    "content-length": String(Buffer.byteLength(body)),
     "cache-control": "no-store",
     ...extraHeaders,
   });
-  res.end(JSON.stringify(payload));
+  res.end(res.req?.method === "HEAD" ? undefined : body);
 }
 
 function sendAuthError(res: ServerResponse, status: number, error: string, extraHeaders: Record<string, string> = {}) {
@@ -1204,13 +1370,21 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/api/threads/search") {
-    if (!isReadMethod) { sendJson(res, 405, { error: "Method not allowed" }, { allow: "GET, HEAD" }); return; }
+    if (req.method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }, { allow: "GET" }); return; }
+    const abortController = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abortController.abort(); };
+    res.on("close", onClose);
     try {
-      const q = (url.searchParams.get("q") || "").slice(0, 120);
-      const data = await searchThreadRollouts(q);
-      sendJson(res, 200, data);
-    } catch (error) {
-      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+      const q = Array.from(url.searchParams.get("q") || "").slice(0, 120).join("");
+      const data = await searchThreadRollouts(q, abortController.signal);
+      if (!res.writableEnded) sendJson(res, 200, data);
+    } catch (error: any) {
+      if (!res.writableEnded) {
+        const status = error?.code === "SEARCH_BUSY" ? 429 : 500;
+        sendJson(res, status, { error: error instanceof Error ? error.message : String(error) });
+      }
+    } finally {
+      res.off("close", onClose);
     }
     return;
   }
@@ -1347,10 +1521,25 @@ const server = createServer(async (req, res) => {
       return;
     }
     try {
-      const image = resolveLocalImage(url.searchParams.get("path"), {
-        cwd: url.searchParams.get("cwd") || defaultCwd,
+      const rawImgPath = url.searchParams.get("path");
+      const reqCwd = url.searchParams.get("cwd") || defaultCwd;
+      const proxied = isProxiedRequest(req);
+      let effectiveAllowedRoots = proxied ? proxiedImageRoots : imageRoots;
+      if (proxied && rawImgPath) {
+        try {
+          let cleaned = rawImgPath.trim().replace(/^file:\/\//i, "").replace(/^sandbox:/i, "");
+          if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) cleaned = cleaned.slice(1);
+          const canon = realPath(resolve(isAbsolute(cleaned) ? cleaned : resolve(reqCwd, cleaned)));
+          const key = process.platform === "win32" ? canon.toLowerCase() : canon;
+          if (allowedCodexImagePaths.has(key)) {
+            effectiveAllowedRoots = [...new Set([...proxiedImageRoots, resolve(canon, "..")])];
+          }
+        } catch {}
+      }
+      const image = resolveLocalImage(rawImgPath, {
+        cwd: reqCwd,
         home: homeDir,
-        allowedRoots: isProxiedRequest(req) ? proxiedImageRoots : imageRoots,
+        allowedRoots: effectiveAllowedRoots,
         allowTempRoots: tempAllowRoots,
       });
       res.writeHead(200, {
