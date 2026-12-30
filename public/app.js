@@ -4524,8 +4524,10 @@ function turnLightSignature(turn){
   const last=items.at(-1);
   const errText=turn.error?formatTurnErrorMessage(turn.error):'';
   const errSig=errText?`${errText.length}:${errText.slice(0,48)}`:'';
+  const statusSig=items.map(i=>i?.status||'').join(',');
+  const sizeSig=items.reduce((sum,i)=>sum+String(i?.text||'').length+String(i?.aggregatedOutput||'').length,0);
   const mcpSig=last?.type==='mcpToolCall'?`${last.error?1:0}:${last.result?1:0}`:'';
-  return `${turn.id}|${turn.status||''}|${errSig}|${items.length}|${last?.id||''}|${last?.status||''}|${String(last?.text||'').length}|${String(last?.aggregatedOutput||'').length}|${last?.changes?.length||0}|${mcpSig}`;
+  return `${turn.id}|${turn.status||''}|${errSig}|${items.length}|${statusSig}|${sizeSig}|${last?.id||''}|${last?.changes?.length||0}|${mcpSig}`;
 }
 async function latestThreadTurn(threadId){try{const live=await rpc('host/thread/live',{threadId});if(live?.active&&live.turn)return live.turn}catch{}try{const result=await rpc('thread/turns/list',{threadId,limit:1,sortDirection:'desc',itemsView:'full'});return result.data?.[0]||null}catch{const result=await rpc('thread/read',{threadId,includeTurns:true});return result.thread?.turns?.at(-1)||null}}
 function activeTurnId(){return $('#sendButton')?.dataset.turnId||''}

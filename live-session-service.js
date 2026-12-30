@@ -35,11 +35,94 @@ function contentChangeDiff(change) {
   return `${header}\n${lines.map(line => prefix + line).join("\n")}\n`;
 }
 
+function safeParseJson(value) {
+  if (value && typeof value === "object") return value;
+  if (typeof value !== "string") return null;
+  try { return JSON.parse(value); }
+  catch { return null; }
+}
+
+function readableCommandFromArray(command, parsedCmd) {
+  if (Array.isArray(parsedCmd)) {
+    const cmds = parsedCmd.map(entry => (typeof entry?.cmd === "string" ? entry.cmd.trim() : "")).filter(Boolean);
+    if (cmds.length) return cmds.join(" && ");
+  }
+  if (typeof command === "string") return command;
+  if (!Array.isArray(command) || !command.length) return "";
+  const flagIdx = command.findIndex(part => part === "-Command" || part === "-c" || part === "-lc");
+  if (flagIdx >= 0 && typeof command[flagIdx + 1] === "string") return command[flagIdx + 1];
+  return command.map(String).join(" ");
+}
+
+function parseApplyPatchChanges(input) {
+  const lines = String(input || "").replace(/\r\n/g, "\n").split("\n");
+  const changes = [];
+  let current = null;
+  const flush = () => {
+    if (!current) return;
+    const diffLines = current.lines;
+    let diff = "";
+    if (current.type === "add") {
+      const content = diffLines.filter(l => l.startsWith("+")).map(l => l.slice(1)).join("\n");
+      diff = contentChangeDiff({ type: "add", content });
+    } else if (current.type === "delete") {
+      const content = diffLines.filter(l => l.startsWith("-")).map(l => l.slice(1)).join("\n");
+      diff = contentChangeDiff({ type: "delete", content });
+    } else if (diffLines.length) {
+      diff = diffLines.join("\n") + "\n";
+    }
+    changes.push({
+      path: current.path,
+      kind: { type: current.type, move_path: current.movePath || null },
+      diff,
+    });
+    current = null;
+  };
+  for (const line of lines) {
+    if (line.startsWith("*** End Patch")) { flush(); break; }
+    if (line.startsWith("*** Add File: ")) { flush(); current = { type: "add", path: line.slice(14).trim(), movePath: null, lines: [] }; continue; }
+    if (line.startsWith("*** Delete File: ")) { flush(); current = { type: "delete", path: line.slice(17).trim(), movePath: null, lines: [] }; continue; }
+    if (line.startsWith("*** Update File: ")) { flush(); current = { type: "update", path: line.slice(17).trim(), movePath: null, lines: [] }; continue; }
+    if (current && line.startsWith("*** Move to: ")) { current.movePath = line.slice(13).trim(); continue; }
+    if (current && !line.startsWith("*** ")) current.lines.push(line);
+  }
+  flush();
+  return changes;
+}
+
+function normalizeFileChangesObject(rawChanges) {
+  if (Array.isArray(rawChanges)) {
+    return rawChanges.map(change => ({
+      path: change?.path || change?.filePath || "",
+      kind: typeof change?.kind === "string" ? { type: change.kind, move_path: null } : (change?.kind || { type: change?.type || "update", move_path: change?.move_path || null }),
+      diff: change?.diff || change?.unified_diff || contentChangeDiff(change),
+    })).filter(c => c.path);
+  }
+  return Object.entries(rawChanges || {}).map(([path, change]) => ({
+    path,
+    kind: { type: change?.type || "update", move_path: change?.move_path || null },
+    diff: change?.unified_diff || change?.diff || contentChangeDiff(change),
+  }));
+}
+
+function normalizeCompletedStatus(rawStatus, fallback = "completed") {
+  const s = String(rawStatus || "").trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === "completed" || s === "complete" || s === "succeeded" || s === "success") return "completed";
+  if (s === "failed" || s === "error" || s === "errored") return "failed";
+  if (s === "interrupted" || s === "cancelled" || s === "canceled" || s === "aborted") return "interrupted";
+  if (s === "inprogress" || s === "in_progress" || s === "running") return "inProgress";
+  return fallback;
+}
+
 function outputDetails(raw) {
   const text = contentText(raw);
   const marker = text.lastIndexOf("\nOutput:\n");
-  let output = marker >= 0 ? text.slice(marker + 9) : "";
+  const header = marker >= 0 ? text.slice(0, marker) : (text.startsWith("Output:\n") ? "" : text);
+  let output = marker >= 0 ? text.slice(marker + 9) : (text.startsWith("Output:\n") ? text.slice(8) : text);
   let exitCode = null;
+  const headerExit = header.match(/^(?:Process exited with code|Exit code:?)\s+(-?\d+)\s*$/im);
+  if (headerExit) exitCode = Number(headerExit[1]);
   const lines = output.trimEnd().split("\n");
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index].trim();
@@ -51,9 +134,9 @@ function outputDetails(raw) {
       break;
     } catch { /* The visible output can contain non-JSON lines. */ }
   }
-  const running = /Script running with (?:cell|session) ID/i.test(text);
+  const running = /\b(?:Script|Process) running with (?:cell|session) ID\b/i.test(text);
   const failed = /Script (?:failed|error)/i.test(text) || (exitCode !== null && exitCode !== 0);
-  return { output, exitCode, running, failed };
+  return { output: marker >= 0 || text.startsWith("Output:\n") || exitCode !== null ? output : "", exitCode, running, failed };
 }
 
 function messageItem(payload, eventMs = 0) {
@@ -116,6 +199,7 @@ function newState() {
     turn: null,
     itemIndex: new Map(),
     commandCalls: new Map(),
+    toolCalls: new Map(),
     activeCommandId: null,
     userSequence: 0,
     hasCompletedUserMessages: false,
@@ -144,9 +228,12 @@ function finishActiveCommand(state, raw) {
   if (index === undefined) return;
   const current = state.turn.items[index];
   const details = outputDetails(raw);
+  const nextStatus = details.running
+    ? "inProgress"
+    : (current.status === "inProgress" ? (details.failed ? "failed" : "completed") : current.status);
   state.turn.items[index] = {
     ...current,
-    status: details.running ? "inProgress" : details.failed ? "failed" : "completed",
+    status: nextStatus,
     aggregatedOutput: details.output || current.aggregatedOutput || "",
     ...(details.exitCode === null ? {} : { exitCode: details.exitCode }),
   };
@@ -168,6 +255,7 @@ export function applyRolloutEvent(state, event) {
     }
     state.itemIndex.clear();
     state.commandCalls.clear();
+    state.toolCalls.clear();
     state.activeCommandId = null;
     state.userSequence = 0;
     state.hasCompletedUserMessages = false;
@@ -228,26 +316,109 @@ export function applyRolloutEvent(state, event) {
     return state;
   }
   if (event.type === "event_msg" && payload.type === "item_completed" &&
-      payload.turn_id === state.turn.id && payload.item?.type === "UserMessage" && payload.item.id) {
-    const { id, content } = payload.item;
-    const item = {
-      id,
-      type: "userMessage",
-      content,
-      status: "completed",
-      ...(eventMs > 0 ? { startedAtMs: eventMs, completedAtMs: eventMs } : {}),
-    };
-    const legacy = state.lastLegacyUserMessage;
-    state.hasCompletedUserMessages = true;
-    state.lastLegacyUserMessage = null;
-    if (legacy && !state.itemIndex.has(id) && state.turn.items.at(-1)?.id === legacy.id &&
-        contentText(content).trim() === legacy.text) {
-      const index = state.itemIndex.get(legacy.id);
-      state.itemIndex.delete(legacy.id);
-      state.itemIndex.set(id, index);
-      state.turn.items[index] = { ...item, legacyId: legacy.id };
-    } else {
-      upsertItem(state, item);
+      payload.turn_id === state.turn.id && payload.item?.type && payload.item.id) {
+    const rawItem = payload.item;
+    if (rawItem.type === "UserMessage") {
+      const { id, content } = rawItem;
+      const item = {
+        id,
+        type: "userMessage",
+        content,
+        status: "completed",
+        ...(eventMs > 0 ? { startedAtMs: eventMs, completedAtMs: eventMs } : {}),
+      };
+      const legacy = state.lastLegacyUserMessage;
+      state.hasCompletedUserMessages = true;
+      state.lastLegacyUserMessage = null;
+      if (legacy && !state.itemIndex.has(id) && state.turn.items.at(-1)?.id === legacy.id &&
+          contentText(content).trim() === legacy.text) {
+        const index = state.itemIndex.get(legacy.id);
+        state.itemIndex.delete(legacy.id);
+        state.itemIndex.set(id, index);
+        state.turn.items[index] = { ...item, legacyId: legacy.id };
+      } else {
+        upsertItem(state, item);
+      }
+      return state;
+    }
+    if (rawItem.type === "CommandExecution") {
+      const exitCode = Number.isInteger(rawItem.exit_code) ? rawItem.exit_code : (Number.isInteger(rawItem.exitCode) ? rawItem.exitCode : undefined);
+      const status = normalizeCompletedStatus(rawItem.status, exitCode !== undefined && exitCode !== 0 ? "failed" : "completed");
+      const cmd = readableCommandFromArray(rawItem.command, rawItem.parsed_cmd || rawItem.parsedCmd);
+      upsertItem(state, {
+        id: rawItem.id,
+        type: "commandExecution",
+        command: cmd,
+        ...(typeof rawItem.cwd === "string" && rawItem.cwd ? { cwd: rawItem.cwd } : {}),
+        ...(Array.isArray(rawItem.parsed_cmd) ? { commandActions: rawItem.parsed_cmd } : {}),
+        status,
+        aggregatedOutput: typeof rawItem.aggregated_output === "string" ? rawItem.aggregated_output : (typeof rawItem.aggregatedOutput === "string" ? rawItem.aggregatedOutput : ""),
+        ...(exitCode === undefined ? {} : { exitCode }),
+      });
+      if (state.activeCommandId === rawItem.id) state.activeCommandId = null;
+      return state;
+    }
+    if (rawItem.type === "FileChange") {
+      const changes = normalizeFileChangesObject(rawItem.changes);
+      if (changes.length) {
+        upsertItem(state, {
+          id: rawItem.id,
+          type: "fileChange",
+          status: normalizeCompletedStatus(rawItem.status, "completed"),
+          changes,
+          aggregatedOutput: typeof rawItem.aggregated_output === "string" ? rawItem.aggregated_output : "",
+        });
+      }
+      return state;
+    }
+    if (rawItem.type === "McpToolCall") {
+      const status = normalizeCompletedStatus(rawItem.status, rawItem.error ? "failed" : "completed");
+      upsertItem(state, {
+        id: rawItem.id,
+        type: "mcpToolCall",
+        server: rawItem.server || "",
+        tool: rawItem.tool || rawItem.name || "",
+        ...(rawItem.arguments !== undefined ? { arguments: rawItem.arguments } : {}),
+        status,
+        ...(rawItem.result !== undefined ? { result: rawItem.result } : {}),
+        ...(rawItem.error !== undefined ? { error: rawItem.error } : {}),
+      });
+      return state;
+    }
+    if (rawItem.type === "Reasoning") {
+      const summary = Array.isArray(rawItem.summary_text)
+        ? rawItem.summary_text.filter(Boolean)
+        : (Array.isArray(rawItem.summary) ? rawItem.summary.map(s => (typeof s === "string" ? s : s?.text || "")).filter(Boolean) : []);
+      if (summary.length) {
+        upsertItem(state, { id: rawItem.id, type: "reasoning", summary, status: "completed" });
+      }
+      return state;
+    }
+    if (rawItem.type === "AgentMessage") {
+      const text = contentText(rawItem.content);
+      if (text) {
+        const prevIdx = state.itemIndex.get(rawItem.id);
+        const prev = prevIdx !== undefined ? state.turn.items[prevIdx] : null;
+        upsertItem(state, {
+          id: rawItem.id,
+          type: "agentMessage",
+          text,
+          phase: rawItem.phase || prev?.phase || "final_answer",
+          ...(eventMs > 0 ? { startedAtMs: prev?.startedAtMs || eventMs, completedAtMs: eventMs } : {}),
+        });
+      }
+      return state;
+    }
+    if (rawItem.type === "ImageView") {
+      if (typeof rawItem.path === "string" && rawItem.path) {
+        upsertItem(state, {
+          id: rawItem.id,
+          type: "imageView",
+          path: rawItem.path,
+          status: normalizeCompletedStatus(rawItem.status, "completed"),
+        });
+      }
+      return state;
     }
     return state;
   }
@@ -270,15 +441,12 @@ export function applyRolloutEvent(state, event) {
   }
   if (event.type === "event_msg" && payload.type === "patch_apply_end") {
     if (payload.turn_id && payload.turn_id !== state.turn.id) return state;
-    const changes = Object.entries(payload.changes || {}).map(([path, change]) => ({
-      path,
-      kind: { type: change?.type || "update", move_path: change?.move_path || null },
-      diff: change?.unified_diff || contentChangeDiff(change),
-    }));
+    const changes = normalizeFileChangesObject(payload.changes);
     if (changes.length) {
-      state.patchSequence += 1;
+      const mapped = payload.call_id ? state.toolCalls.get(payload.call_id) : null;
+      const itemId = mapped?.id || (payload.call_id ? payload.call_id : `host-patch-${state.turn.id}-${++state.patchSequence}`);
       upsertItem(state, {
-        id: `host-patch-${state.turn.id}-${state.patchSequence}`,
+        id: itemId,
         type: "fileChange",
         status: payload.success === false ? "failed" : payload.status || "completed",
         changes,
@@ -292,23 +460,131 @@ export function applyRolloutEvent(state, event) {
   if (message) { upsertItem(state, message); return state; }
   const reasoning = reasoningItem(payload);
   if (reasoning) { upsertItem(state, reasoning); return state; }
+  if (payload.type === "function_call") {
+    const callId = payload.call_id || payload.id;
+    const name = String(payload.name || "");
+    const args = safeParseJson(payload.arguments) || {};
+    if (name === "exec_command" && typeof args.cmd === "string" && args.cmd.trim()) {
+      upsertItem(state, {
+        id: callId,
+        type: "commandExecution",
+        command: args.cmd,
+        ...(typeof args.workdir === "string" && args.workdir ? { cwd: args.workdir } : {}),
+        status: "inProgress",
+        aggregatedOutput: "",
+      });
+      if (payload.call_id) {
+        state.commandCalls.set(payload.call_id, callId);
+        state.toolCalls.set(payload.call_id, { id: callId, type: "commandExecution" });
+      }
+      state.activeCommandId = callId;
+      return state;
+    }
+    if (name === "write_stdin") return state;
+    if (name === "view_image" && typeof args.path === "string" && args.path) {
+      upsertItem(state, {
+        id: callId,
+        type: "imageView",
+        path: args.path,
+        status: "inProgress",
+      });
+      if (payload.call_id) state.toolCalls.set(payload.call_id, { id: callId, type: "imageView" });
+      return state;
+    }
+    if (name && (typeof payload.namespace === "string" && payload.namespace.startsWith("mcp__"))) {
+      const server = payload.namespace.slice(5).replace(/_/g, "-");
+      upsertItem(state, {
+        id: callId,
+        type: "mcpToolCall",
+        server,
+        tool: name,
+        arguments: args,
+        status: "inProgress",
+      });
+      if (payload.call_id) state.toolCalls.set(payload.call_id, { id: callId, type: "mcpToolCall" });
+      return state;
+    }
+    return state;
+  }
   if (payload.type === "custom_tool_call") {
+    const callId = payload.call_id || payload.id;
+    if (payload.name === "apply_patch") {
+      const changes = parseApplyPatchChanges(payload.input);
+      upsertItem(state, {
+        id: callId,
+        type: "fileChange",
+        status: "inProgress",
+        changes,
+        aggregatedOutput: "",
+      });
+      if (payload.call_id) state.toolCalls.set(payload.call_id, { id: callId, type: "fileChange" });
+      return state;
+    }
     const command = commandFromToolInput(payload.input);
     if (command) {
-      const id = payload.id || payload.call_id;
-      upsertItem(state, { id, type: "commandExecution", command, status: "inProgress", aggregatedOutput: "" });
-      if (payload.call_id) state.commandCalls.set(payload.call_id, id);
-      state.activeCommandId = id;
+      upsertItem(state, { id: callId, type: "commandExecution", command, status: "inProgress", aggregatedOutput: "" });
+      if (payload.call_id) {
+        state.commandCalls.set(payload.call_id, callId);
+        state.toolCalls.set(payload.call_id, { id: callId, type: "commandExecution" });
+      }
+      state.activeCommandId = callId;
     }
     return state;
   }
   if (payload.type === "custom_tool_call_output") {
+    const mapped = state.toolCalls.get(payload.call_id);
+    if (mapped?.type === "fileChange") {
+      const index = state.itemIndex.get(mapped.id);
+      if (index !== undefined) {
+        const details = outputDetails(payload.output);
+        const current = state.turn.items[index];
+        state.turn.items[index] = {
+          ...current,
+          status: details.failed ? "failed" : "completed",
+          aggregatedOutput: details.output || contentText(payload.output) || current.aggregatedOutput || "",
+        };
+      }
+      return state;
+    }
+    if (payload.call_id && !state.commandCalls.has(payload.call_id)) return state;
     const commandId = state.commandCalls.get(payload.call_id);
     if (commandId) state.activeCommandId = commandId;
     finishActiveCommand(state, payload.output);
     return state;
   }
-  if (payload.type === "function_call_output") finishActiveCommand(state, payload.output);
+  if (payload.type === "function_call_output") {
+    const mapped = payload.call_id ? state.toolCalls.get(payload.call_id) : null;
+    if (mapped?.type === "mcpToolCall") {
+      const index = state.itemIndex.get(mapped.id);
+      if (index !== undefined) {
+        const current = state.turn.items[index];
+        const rawText = contentText(payload.output);
+        const isErr = /^(?:error\b|failed:|mcp .* failed)/i.test(rawText.trim());
+        state.turn.items[index] = {
+          ...current,
+          status: current.status === "inProgress" ? (isErr ? "failed" : "completed") : current.status,
+          ...(current.result === undefined && !isErr && rawText ? { result: safeParseJson(rawText) || rawText } : {}),
+          ...(current.error === undefined && isErr ? { error: rawText } : {}),
+        };
+      }
+      return state;
+    }
+    if (mapped?.type === "imageView") {
+      const index = state.itemIndex.get(mapped.id);
+      if (index !== undefined) {
+        const current = state.turn.items[index];
+        state.turn.items[index] = {
+          ...current,
+          status: current.status === "inProgress" ? "completed" : current.status,
+        };
+      }
+      return state;
+    }
+    if (payload.call_id && !state.commandCalls.has(payload.call_id)) return state;
+    const commandId = state.commandCalls.get(payload.call_id);
+    if (commandId) state.activeCommandId = commandId;
+    finishActiveCommand(state, payload.output);
+  }
   return state;
 }
 

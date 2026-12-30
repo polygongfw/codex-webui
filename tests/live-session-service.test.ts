@@ -253,4 +253,125 @@ describe("Desktop-style live session reader", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("reconstructs Desktop function_call, apply_patch, MCP, and item_completed tool events without duplicates", () => {
+    const input = [
+      line("event_msg", { type: "task_started", turn_id: "turn-desk", started_at: 100 }),
+      line("response_item", {
+        type: "function_call",
+        id: "fc_call-cmd-1",
+        call_id: "call-cmd-1",
+        name: "exec_command",
+        arguments: JSON.stringify({ cmd: "bun test", workdir: "D:\\proj" }),
+      }),
+      line("response_item", {
+        type: "function_call",
+        id: "fc_call-stdin-1",
+        call_id: "call-stdin-1",
+        name: "write_stdin",
+        arguments: JSON.stringify({ chars: "", session_id: 123 }),
+      }),
+      line("response_item", {
+        type: "function_call",
+        id: "fc_call-mcp-1",
+        call_id: "call-mcp-1",
+        name: "getStatus",
+        namespace: "mcp__whistle_mcp",
+        arguments: JSON.stringify({ verbose: true }),
+      }),
+      line("response_item", {
+        type: "custom_tool_call",
+        id: "ctc_call-patch-1",
+        call_id: "call-patch-1",
+        name: "apply_patch",
+        input: "*** Begin Patch\n*** Add File: D:\\proj\\a.js\n+export const ok = 1;\n*** End Patch\n",
+      }),
+    ].join("");
+    const active = parseRollout(input);
+    expect(active.active).toBe(true);
+    expect(active.turn.items.map((i: any) => [i.id, i.type, i.status])).toEqual([
+      ["call-cmd-1", "commandExecution", "inProgress"],
+      ["call-mcp-1", "mcpToolCall", "inProgress"],
+      ["call-patch-1", "fileChange", "inProgress"],
+    ]);
+    expect(active.turn.items[0]).toMatchObject({ command: "bun test", cwd: "D:\\proj" });
+    expect(active.turn.items[1]).toMatchObject({ server: "whistle-mcp", tool: "getStatus", arguments: { verbose: true } });
+    expect(active.turn.items[2]).toMatchObject({ changes: [{ path: "D:\\proj\\a.js", kind: { type: "add", move_path: null } }] });
+
+    const done = parseRollout(input + [
+      line("response_item", {
+        type: "function_call_output",
+        call_id: "call-cmd-1",
+        output: "Chunk ID: abc\nWall time: 0.3 seconds\nProcess exited with code 1\nOriginal token count: 10\nOutput:\nFAIL boom\n",
+      }),
+      line("event_msg", {
+        type: "item_completed",
+        turn_id: "turn-desk",
+        item: {
+          type: "CommandExecution",
+          id: "call-cmd-1",
+          command: ["pwsh.exe", "-NoProfile", "-Command", "bun test"],
+          parsed_cmd: [{ type: "unknown", cmd: "bun test" }],
+          status: "failed",
+          aggregated_output: "FAIL boom\n",
+          exit_code: 1,
+        },
+      }),
+      line("response_item", {
+        type: "custom_tool_call_output",
+        call_id: "call-patch-1",
+        output: "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA D:\\proj\\a.js\n",
+      }),
+      line("event_msg", {
+        type: "item_completed",
+        turn_id: "turn-desk",
+        item: {
+          type: "McpToolCall",
+          id: "call-mcp-1",
+          server: "whistle-mcp",
+          tool: "getStatus",
+          arguments: { verbose: true },
+          status: "completed",
+          result: { ok: true },
+        },
+      }),
+      line("event_msg", {
+        type: "item_completed",
+        turn_id: "turn-desk",
+        item: {
+          type: "FileChange",
+          id: "call-patch-1",
+          status: "completed",
+          changes: { "D:\\proj\\a.js": { type: "add", content: "export const ok = 1;\n" } },
+        },
+      }),
+    ].join(""));
+    expect(done.turn.items).toHaveLength(3);
+    expect(done.turn.items[0]).toMatchObject({ id: "call-cmd-1", command: "bun test", status: "failed", exitCode: 1, aggregatedOutput: "FAIL boom\n" });
+    expect(done.turn.items[1]).toMatchObject({ id: "call-mcp-1", status: "completed", result: { ok: true } });
+    expect(done.turn.items[2]).toMatchObject({ id: "call-patch-1", status: "completed", changes: [{ path: "D:\\proj\\a.js", diff: "@@ -0,0 +1,1 @@\n+export const ok = 1;\n" }] });
+  });
+
+  test("keeps running exec_command active on Process running output, handles view_image, preserves commentary phase, and ignores unrelated write_stdin output", () => {
+    const input = [
+      line("event_msg", { type: "task_started", turn_id: "turn-edge", started_at: 200 }),
+      line("response_item", { type: "message", id: "msg-c", role: "assistant", phase: "commentary", content: [{ type: "output_text", text: "Checking..." }] }),
+      line("event_msg", { type: "item_completed", turn_id: "turn-edge", item: { type: "AgentMessage", id: "msg-c", content: [{ type: "Text", text: "Checking..." }] } }),
+      line("response_item", { type: "function_call", call_id: "cmd-bg", name: "exec_command", arguments: JSON.stringify({ cmd: "sleep 30" }) }),
+      line("response_item", { type: "function_call_output", call_id: "cmd-bg", output: "Chunk ID: 1\nWall time: 5s\nProcess running with session ID 99\nOutput:\n" }),
+      line("response_item", { type: "function_call", call_id: "stdin-poll", name: "write_stdin", arguments: JSON.stringify({ chars: "", session_id: 99 }) }),
+      line("response_item", { type: "function_call_output", call_id: "stdin-poll", output: "Chunk ID: 2\nProcess exited with code 0\nOutput:\ndone\n" }),
+      line("response_item", { type: "custom_tool_call_output", call_id: "unknown-custom", output: "Exit code: 1\nOutput:\nignored\n" }),
+      line("response_item", { type: "function_call", call_id: "cmd-body-exit", name: "exec_command", arguments: JSON.stringify({ cmd: "echo Exit code: 1" }) }),
+      line("response_item", { type: "function_call_output", call_id: "cmd-body-exit", output: "Chunk ID: 3\nProcess exited with code 0\nOutput:\nExit code: 1\n" }),
+      line("response_item", { type: "function_call", call_id: "img-1", name: "view_image", arguments: JSON.stringify({ path: "C:\\tmp\\shot.png" }) }),
+      line("event_msg", { type: "item_completed", turn_id: "turn-edge", item: { type: "ImageView", id: "img-1", path: "file:///C:/tmp/shot.png" } }),
+    ].join("");
+    const st = parseRollout(input);
+    expect(st.turn.items[0]).toMatchObject({ id: "msg-c", type: "agentMessage", phase: "commentary" });
+    expect(st.turn.items[1]).toMatchObject({ id: "cmd-bg", type: "commandExecution", status: "inProgress" });
+    expect(st.turn.items[2]).toMatchObject({ id: "cmd-body-exit", type: "commandExecution", status: "completed", exitCode: 0 });
+    expect(st.turn.items[3]).toMatchObject({ id: "img-1", type: "imageView", path: "file:///C:/tmp/shot.png", status: "completed" });
+    expect(st.turn.items).toHaveLength(4);
+  });
 });
