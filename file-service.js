@@ -42,8 +42,8 @@ function expandFilePath(value, home) {
   if (/^file:/i.test(input)) return safeFileUrlToPath(input);
   if (/^sandbox:/i.test(input)) return decodePath(input.replace(/^sandbox:/i, ""));
   if (input === "~") return home;
-  if (input.startsWith("~/") || input.startsWith("~\\")) return resolve(home, input.slice(2));
-  return input;
+  if (input.startsWith("~/") || input.startsWith("~\\")) return resolve(home, decodePath(input.slice(2)));
+  return decodePath(input);
 }
 
 export function resolveLocalFile(input, {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listFolders, resolveBrowsePath } from "../folder-service.js";
@@ -21,9 +21,13 @@ describe("folder browser", () => {
   });
 
   test("allows browsing only under configured roots", () => {
-    const home = join(tmpdir(), "codex-webui-home");
-    expect(resolveBrowsePath("~/projects", [home], home)).toBe(join(home, "projects"));
-    expect(() => resolveBrowsePath("/etc", [home], home)).toThrow("outside allowed roots");
+    const home = mkdtempSync(join(tmpdir(), "codex-webui-home-"));
+    try {
+      expect(resolveBrowsePath("~/projects", [home], home)).toBe(join(home, "projects"));
+      expect(() => resolveBrowsePath("/etc", [home], home)).toThrow("outside allowed roots");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test("returns parent only when parent is still allowed", () => {
