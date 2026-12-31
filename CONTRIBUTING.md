@@ -25,7 +25,7 @@ Requirements:
 - Chrome, Edge, or Playwright Chromium for browser tests
 
 ```bash
-git clone https://github.com/lezi-fun/codex-webui.git
+git clone https://github.com/polygongfw/codex-webui.git
 cd codex-webui
 bun install
 bun run dev

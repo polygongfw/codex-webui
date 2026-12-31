@@ -11,14 +11,16 @@
 </p>
 
 <p align="center">
-  <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/lezi-fun/codex-webui?style=flat-square"></a>
-  <a href="https://github.com/lezi-fun/codex-webui/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/lezi-fun/codex-webui?style=flat-square"></a>
-  <a href="https://github.com/lezi-fun/codex-webui/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/lezi-fun/codex-webui?style=flat-square"></a>
+  <a href="./LICENSE"><img alt="MIT License" src="https://img.shields.io/github/license/polygongfw/codex-webui?style=flat-square"></a>
+  <a href="https://github.com/polygongfw/codex-webui/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/polygongfw/codex-webui?style=flat-square"></a>
+  <a href="https://github.com/polygongfw/codex-webui/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/polygongfw/codex-webui?style=flat-square"></a>
   <a href="https://bun.sh/"><img alt="Bun 1.3 or newer" src="https://img.shields.io/badge/Bun-1.3%2B-fbf0df?style=flat-square&amp;logo=bun&amp;logoColor=000"></a>
 </p>
 
 > [!IMPORTANT]
 > This is an **unofficial community project**. It is not affiliated with, endorsed by, or maintained by OpenAI. OpenAI and Codex are trademarks of their respective owners.
+>
+> Based on [lezi-fun/codex-webui](https://github.com/lezi-fun/codex-webui) (MIT License) with additional mobile, protocol, rendering, and security enhancements. See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
 Codex WebUI connects directly to `codex app-server --stdio` and exposes the local Codex experience through a responsive browser interface. It keeps real threads, models, streaming responses, tool activity, approval requests, diffs, and token usage instead of simulating them in a static frontend.
 
@@ -44,6 +46,11 @@ Codex WebUI connects directly to `codex app-server --stdio` and exposes the loca
 - Responsive desktop and mobile layouts with full-screen Summary and Task Side Panel drawers on phones
 - On mobile, tap outside the session sidebar or start a new chat to close it
 - Localhost-only by default; authenticated LAN access is opt-in
+- Full-screen mobile conversation list on phones, Pinned/Recent groups, custom thread sections (`create`/`rename`/`delete`/`move`), archived chats view, copy/new-tab/unread actions, and long-press / right-click menus
+- Turn-level edited files summary card with Undo/Reapply, Fork into new chat, auto-queueing to Codex Desktop on active-writer locks, and one-tap Fork & send recovery
+- Expanded `/` slash commands, `$` skills & `@` mentions (files, changed files, agents, skills, plugins, apps, tasks), `/review` target picker, `/goal` status & token budget dialog, and MCP status with Reload MCP
+- Trace view, message timestamps, date dividers, rollout token & cache-hit telemetry, pinned code headers with copy/wrap and offline syntax highlighting, GFM task checkboxes, scrollable tables, turn minimap, and Markdown chat export
+- Image attachments sent as `localImage` with upload cleanup (`DELETE /api/files/upload`), HTTP `Range` downloads, desktop image zoom controls, per-thread draft isolation, `Ctrl/Cmd+B/F/J/K` shortcuts, SSE auto-reconnect, Brotli compression, subpath hosting, and Windows compatibility improvements
 
 ## Requirements
 
@@ -65,7 +72,7 @@ Complete the Codex sign-in flow before starting this project.
 ## Quick start
 
 ```bash
-git clone https://github.com/lezi-fun/codex-webui.git
+git clone https://github.com/polygongfw/codex-webui.git
 cd codex-webui
 bun install
 bun run start

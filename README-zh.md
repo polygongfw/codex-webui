@@ -11,14 +11,16 @@
 </p>
 
 <p align="center">
-  <a href="./LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/github/license/lezi-fun/codex-webui?style=flat-square"></a>
-  <a href="https://github.com/lezi-fun/codex-webui/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lezi-fun/codex-webui?style=flat-square"></a>
-  <a href="https://github.com/lezi-fun/codex-webui/issues"><img alt="GitHub Issues" src="https://img.shields.io/github/issues/lezi-fun/codex-webui?style=flat-square"></a>
+  <a href="./LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/github/license/polygongfw/codex-webui?style=flat-square"></a>
+  <a href="https://github.com/polygongfw/codex-webui/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/polygongfw/codex-webui?style=flat-square"></a>
+  <a href="https://github.com/polygongfw/codex-webui/issues"><img alt="GitHub Issues" src="https://img.shields.io/github/issues/polygongfw/codex-webui?style=flat-square"></a>
   <a href="https://bun.sh/"><img alt="Bun 1.3 或更高版本" src="https://img.shields.io/badge/Bun-1.3%2B-fbf0df?style=flat-square&amp;logo=bun&amp;logoColor=000"></a>
 </p>
 
 > [!IMPORTANT]
 > 这是一个**非官方社区项目**，与 OpenAI 没有隶属、背书或维护关系。OpenAI、Codex 及相关标识归其各自权利人所有。
+>
+> 本项目基于 [lezi-fun/codex-webui](https://github.com/lezi-fun/codex-webui)（MIT 许可证）二次开发，增强了移动端体验、协议能力、渲染细节与安全边界。详情见 [LICENSE](./LICENSE) 与 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 
 Codex WebUI 直接连接 `codex app-server --stdio`，通过响应式浏览器界面提供本地 Codex 体验。模型列表、历史会话、流式回答、工具活动、审批请求、Diff 和 Token 使用量均来自真实 app-server，而不是前端静态模拟。
 
@@ -38,12 +40,17 @@ Codex WebUI 直接连接 `codex app-server --stdio`，通过响应式浏览器�
 - Codex Desktop 风格的 46px 顶栏，分别提供 Bottom Panel、Summary 和 Task Side Panel 控制；Bottom Panel 打开官方式 New tab 启动页
 - 基于 xterm.js 的真实 Bottom Panel PTY 终端，支持 256 色 ANSI、窗口尺寸同步，以及 Vim/控制键交互
 - 默认收起的 Summary 面板，对齐原生 Environment、Scheduled、Computer Use、Plan、Side tasks 和 Sources 区块；app-server 可提供的数据会真实展示，仅原生 store 可提供的区块使用明确的不可用或空状态，不会伪造内容
-- 默认收起的 Task Side Panel，复刻官方 New tab 启动页：Review 打开真实 Diff，Files opens the [active project tree](./README.md#highlights)；其中仅原生桥接支持的 Terminal、Browser 和 Side task 会明确提示当前不可用，不会伪造工具界面
+- 默认收起的 Task Side Panel，复刻官方 New tab 启动页：Review 打开真实 Diff，Files 打开当前会话的[项目文件树](./README.md#highlights)；其中仅原生桥接支持的 Terminal、Browser 和 Side task 会明确提示当前不可用，不会伪造工具界面
 - 使用统一 Codex 风格 token 的浅色/深色界面，以及灰色透明背景的单色 Codex Knot
 - 长会话先显示最近 5 轮。向上滚动到顶部附近，或点击「加载更早的消息」，每次再加载 5 轮并保持阅读位置。
 - 桌面与移动端响应式布局，手机端使用全屏 Summary 与 Task Side Panel 抽屉
 - 移动端点击会话侧栏外的内容区或新建会话时，侧栏自动收起
 - 默认只监听 localhost；局域网访问需显式启用认证
+- 移动端全屏会话列表（小屏）、置顶/最近分组、自定义分区管理（新建/重命名/删除/移入）、已归档对话切换、复制/新标签页/未读操作，以及长按/右键菜单
+- 轮次级已编辑文件卡片（支持撤销/重做与分支到新聊天）、桌面端会话锁定时自动加入队列与一键分叉续发
+- 扩展 `/` 斜杠命令、`$` 技能与 `@` 提及（文件、更改文件、智能体、技能、插件、应用、任务），新增 `/review` 范围弹窗、`/goal` 状态与 Token 预算弹窗、MCP 状态与一键重载
+- 对话/轨迹（Trace）双视图、消息时间戳与日期分隔、Token 与缓存命中遥测、固定代码块头部（复制/自动换行与离线语法高亮）、GFM 任务复选框、表格横向滚动、轮次导航条与导出 Markdown
+- 图片附件按 `localImage` 发送并支持删除清理（`DELETE /api/files/upload`）、下载 `Range` 断点续传、桌面端图片缩放控制、会话草稿隔离、`Ctrl/Cmd+B/F/J/K` 快捷键、SSE 自动重连、Brotli 压缩、子路径部署与 Windows 兼容性增强
 
 ## 环境要求
 
@@ -65,7 +72,7 @@ codex
 ## 快速开始
 
 ```bash
-git clone https://github.com/lezi-fun/codex-webui.git
+git clone https://github.com/polygongfw/codex-webui.git
 cd codex-webui
 bun install
 bun run start
