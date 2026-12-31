@@ -26,9 +26,15 @@ Codex WebUI 直接连接 `codex app-server --stdio`，通过响应式浏览器�
 
 ![Codex WebUI 桌面截图](./docs/assets/overview.png)
 
-<p align="center">
-  <img src="./docs/assets/mobile.png" alt="Codex WebUI 移动端会话列表截图" width="300">
-</p>
+## 界面预览
+
+| 深色模式 · 轨迹视图与分屏 Diff | 斜杠命令与摘要面板 |
+| --- | --- |
+| ![深色模式轨迹视图与分屏 Diff](./docs/assets/desktop-dark-trace.png) | ![斜杠命令与摘要面板](./docs/assets/desktop-slash.png) |
+
+| 移动端全屏会话列表 | 移动端聊天视图 | 移动端长按操作菜单 |
+| :---: | :---: | :---: |
+| <img src="./docs/assets/mobile.png" alt="移动端全屏会话列表" width="240"> | <img src="./docs/assets/mobile-chat.png" alt="移动端聊天视图" width="240"> | <img src="./docs/assets/mobile-actions.png" alt="移动端长按操作菜单" width="240"> |
 
 ## 主要功能
 

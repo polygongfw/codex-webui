@@ -26,9 +26,15 @@ Codex WebUI connects directly to `codex app-server --stdio` and exposes the loca
 
 ![Codex WebUI desktop screenshot](./docs/assets/overview.png)
 
-<p align="center">
-  <img src="./docs/assets/mobile.png" alt="Codex WebUI mobile conversation list screenshot" width="300">
-</p>
+## Screenshots
+
+| Dark mode · Trace view & split diff | Slash commands & summary panel |
+| --- | --- |
+| ![Dark mode Trace view and split diff](./docs/assets/desktop-dark-trace.png) | ![Slash commands and summary panel](./docs/assets/desktop-slash.png) |
+
+| Mobile conversation list | Mobile chat view | Mobile action sheet |
+| :---: | :---: | :---: |
+| <img src="./docs/assets/mobile.png" alt="Mobile conversation list" width="240"> | <img src="./docs/assets/mobile-chat.png" alt="Mobile chat view" width="240"> | <img src="./docs/assets/mobile-actions.png" alt="Mobile action sheet" width="240"> |
 
 ## Highlights
 
