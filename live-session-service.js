@@ -671,6 +671,13 @@ export class LiveSessionStore {
   #generation = 0;
 
   #touchEntry(path, entry) {
+    if (!entry.state.active && entry.state.turn) {
+      entry.state.turn = null;
+      entry.state.itemIndex.clear();
+      entry.state.commandCalls.clear();
+      entry.state.toolCalls.clear();
+      entry.state.lastLegacyUserMessage = null;
+    }
     this.#entries.delete(path);
     this.#entries.set(path, entry);
     while (this.#entries.size > MAX_CACHED_SESSIONS) {
@@ -812,6 +819,8 @@ export class LiveSessionStore {
 
   async #readUsageAsyncFull(path, gen) {
     const fh = await open(path, "r");
+    let closed = false;
+    const closeFh = async () => { if (!closed) { closed = true; await fh.close().catch(() => {}); } };
     try {
       const st = await fh.stat();
       const size = st.size;

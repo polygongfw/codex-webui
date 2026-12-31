@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import pty from 'node-pty';
 
@@ -7,8 +7,13 @@ const cols = Number(process.argv[3]) || 100;
 const rows = Number(process.argv[4]) || 24;
 
 function resolveShell() {
+  if (process.platform === 'win32') {
+    if (process.env.SHELL && /\.exe$/i.test(process.env.SHELL)) {
+      try { if (statSync(process.env.SHELL).isFile()) return process.env.SHELL; } catch {}
+    }
+    return 'powershell.exe';
+  }
   if (process.env.SHELL) return process.env.SHELL;
-  if (process.platform === 'win32') return 'powershell.exe';
   return ['/bin/zsh', '/bin/bash', '/bin/sh'].find(candidate => existsSync(candidate)) || '/bin/sh';
 }
 

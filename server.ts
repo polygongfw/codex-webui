@@ -195,6 +195,9 @@ const reviewDiffs = new ReviewDiffStore();
 const sidebarProjects = createSidebarProjects(request);
 const liveSessions = new LiveSessionStore();
 const threadPaths = new Map<string, string>();
+const threadTitles = new Map<string, string>();
+let activeFileSearches = 0;
+const MAX_CONCURRENT_FILE_SEARCHES = 4;
 const threadCwds = new Map<string, string>();
 const liveTurnFileChanges = new Map<string, Map<string, any[]>>();
 const MAX_THREAD_PATHS = 2000;
@@ -250,8 +253,13 @@ function handleCodexExit(child: ChildProcessWithoutNullStreams, code: number | n
   accountLoader.invalidate();
   reviewDiffs.clear();
   threadCwds.clear();
+  threadPaths.clear();
+  threadTitles.clear();
+  allowedCodexImagePaths.clear();
+  liveSessions.clear();
   liveTurnFileChanges.clear();
   activeServerRequests.clear();
+  pendingServerRequestPayloads.clear();
   allowedSkillPathsLocal.clear();
   allowedSkillPathsProxied.clear();
   broadcast({ type: "bridge/status", status: "disconnected", code, signal });
@@ -401,12 +409,26 @@ function handleCodex(message: any) {
     const reqId = Number(message.id);
     if (Number.isSafeInteger(reqId)) {
       activeServerRequests.add(reqId);
-      if (activeServerRequests.size > 500) activeServerRequests.delete(activeServerRequests.values().next().value!);
+      while (activeServerRequests.size > 500) {
+        activeServerRequests.delete(activeServerRequests.values().next().value!);
+      }
     }
     broadcast({ type: "codex/request", payload: message });
     return;
   }
   if (message.method) {
+    if (message.method === "serverRequest/resolved") {
+      const resolvedId = Number(message.params?.requestId);
+      if (Number.isSafeInteger(resolvedId)) activeServerRequests.delete(resolvedId);
+    }
+    if (message.method === "thread/name/updated" && typeof message.params?.threadId === "string" && typeof message.params?.name === "string") {
+      const cleanName = message.params.name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+      if (cleanName) {
+        threadTitles.delete(message.params.threadId);
+        threadTitles.set(message.params.threadId, cleanName);
+        while (threadTitles.size > MAX_THREAD_PATHS) threadTitles.delete(threadTitles.keys().next().value!);
+      }
+    }
     if (message.method === "project/changed" || message.method === "thread/project/updated") sidebarProjects.invalidate();
     if (message.method === "account/updated") accountLoader.invalidate();
     if (message.method === "turn/diff/updated") reviewDiffs.record(message.params || {});
@@ -415,7 +437,8 @@ function handleCodex(message: any) {
       recordFileChangeDiff({ ...message.params, itemId: message.params.item.id, changes: message.params.item.changes });
     }
     if ((message.method === "item/completed" || message.method === "item/started") && message.params?.item) {
-      recordAllowedImagesFromItem(message.params.item);
+      const itemThreadId = typeof message.params?.threadId === "string" ? message.params.threadId : "";
+      recordAllowedImagesFromItem(message.params.item, (itemThreadId && threadCwds.get(itemThreadId)) || defaultCwd);
     }
     if (message.method === "turn/completed") {
       const tId = typeof message.params?.threadId === "string" ? message.params.threadId : "";
@@ -424,7 +447,7 @@ function handleCodex(message: any) {
         recordReviewDiffsFromRpc("thread/read", { threadId: tId }, { thread: { id: tId, cwd: threadCwds.get(tId) || "", turns: [turnObj] } });
         liveTurnFileChanges.delete(`${tId}\0${turnObj.id}`);
       }
-      recordAllowedImagesFromRpc(message.params);
+      recordAllowedImagesFromRpc(message.params, (tId && threadCwds.get(tId)) || defaultCwd);
       notifyNtfyTurnCompleted(message.params || {});
     }
     broadcast({ type: "codex/notification", payload: message });
@@ -433,13 +456,36 @@ function handleCodex(message: any) {
 
 async function notifyNtfyTurnCompleted(params: any) {
   if (!ntfyTopic) return;
-  const turnId = typeof params?.turn?.id === "string" ? params.turn.id : "";
+  const rawTurnId = typeof params?.turn?.id === "string" ? params.turn.id : "";
+  const turnId = rawTurnId && !/[\r\n\u0000-\u001f\u007f]/.test(rawTurnId) ? rawTurnId : "";
   const threadId = typeof params?.threadId === "string" ? params.threadId : "";
-  const body = `Codex task completed${threadId ? ` (thread ${threadId.slice(0, 8)})` : ""}`;
+  const status = String(params?.turn?.status || "completed").toLowerCase();
+  const isFailed = status === "failed" || status === "error";
+  const isInterrupted = status === "interrupted" || status === "aborted" || status === "cancelled" || status === "canceled";
+  const titleText = isFailed ? "Codex task failed" : (isInterrupted ? "Codex task stopped" : "Codex task completed");
+  const tag = isFailed ? "warning" : (isInterrupted ? "octagonal_sign" : "white_check_mark");
+  const threadLabel = threadId ? (threadTitles.get(threadId) || `thread ${threadId.slice(0, 8)}`) : "";
+  const body = threadLabel ? `${titleText}: ${threadLabel}` : titleText;
+  let clickUrl = "";
+  const rawPublicBase = (process.env.CODEX_WEBUI_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  if (rawPublicBase && threadId && !/[\r\n\u0000-\u001f\u007f]/.test(rawPublicBase)) {
+    try {
+      const parsed = new URL(rawPublicBase);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        clickUrl = `${rawPublicBase}/?thread=${encodeURIComponent(threadId)}`;
+      }
+    } catch {}
+  }
+  const headers: Record<string, string> = {
+    Title: titleText,
+    Tags: tag,
+    ...(turnId ? { "X-Turn-Id": turnId } : {}),
+    ...(clickUrl ? { Click: clickUrl } : {}),
+  };
   try {
     await fetch(`${ntfyUrl}/${encodeURIComponent(ntfyTopic)}`, {
       method: "POST",
-      headers: { Title: "Codex task completed", Tags: "white_check_mark", ...(turnId ? { "X-Turn-Id": turnId } : {}) },
+      headers,
       body,
       signal: AbortSignal.timeout(10000),
     });
@@ -496,6 +542,14 @@ function recordThreadPathsFromRpc(result: any) {
       threadPaths.delete(thread.id);
       threadPaths.set(thread.id, thread.path);
       while (threadPaths.size > MAX_THREAD_PATHS) threadPaths.delete(threadPaths.keys().next().value!);
+    }
+    if (thread?.id && typeof thread.name === "string") {
+      const title = thread.name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+      if (title) {
+        threadTitles.delete(thread.id);
+        threadTitles.set(thread.id, title);
+        while (threadTitles.size > MAX_THREAD_PATHS) threadTitles.delete(threadTitles.keys().next().value!);
+      }
     }
     if (typeof thread?.id === "string" && typeof thread?.cwd === "string" && thread.cwd.trim()) {
       threadCwds.delete(thread.id);
@@ -687,9 +741,28 @@ async function searchRolloutFile(fullPath: string, filename: string, needleLower
   try {
     const st = await fh.stat();
     const limit = Math.min(st.size, THREAD_SEARCH_MAX_BYTES_PER_FILE);
-    const hitEof = limit === st.size;
+    // Read the newest tail when rollout files exceed the per-file byte budget.
+    const tailStart = Math.max(0, st.size - limit);
+    if (tailStart > 0 && !threadId) {
+      const headLen = Math.min(tailStart, 65536);
+      const headBuf = Buffer.alloc(headLen);
+      const { bytesRead: headRead } = await fh.read(headBuf, 0, headLen, 0);
+      if (headRead > 0) {
+        const nl = headBuf.indexOf(0x0a);
+        const metaLine = (nl >= 0 ? headBuf.subarray(0, nl) : headBuf.subarray(0, headRead)).toString("utf8");
+        if (metaLine.includes('"session_meta"')) {
+          try {
+            const parsed = JSON.parse(metaLine);
+            if (parsed?.type === "session_meta" && typeof parsed?.payload?.id === "string") threadId = parsed.payload.id;
+          } catch {}
+        }
+      }
+    }
+    let offset = tailStart > 0 ? tailStart - 1 : 0;
+    const skipFirstPartialLine = tailStart > 0;
+    let skippedFirst = false;
+    const hitEof = true;
     const buf = Buffer.alloc(Math.min(THREAD_SEARCH_CHUNK_BYTES, Math.max(limit, 1)));
-    let offset = 0;
     let lineBuf: Buffer = Buffer.alloc(0);
     let droppingOversizedLine = false;
     const checkLine = (raw: Buffer): { id: string; snippet: string; role: string } | null => {
@@ -730,9 +803,9 @@ async function searchRolloutFile(fullPath: string, filename: string, needleLower
       const snippet = makeSearchSnippet(text, needleLower);
       return snippet ? { id: threadId, snippet, role } : null;
     };
-    while (offset < limit) {
+    while (offset < st.size) {
       if (signal?.aborted || Date.now() >= deadline) return null;
-      const want = Math.min(buf.length, limit - offset);
+      const want = Math.min(buf.length, st.size - offset);
       const { bytesRead } = await fh.read(buf, 0, want, offset);
       if (bytesRead <= 0) break;
       offset += bytesRead;
@@ -752,6 +825,13 @@ async function searchRolloutFile(fullPath: string, filename: string, needleLower
           }
           break;
         }
+        if (skipFirstPartialLine && !skippedFirst) {
+          skippedFirst = true;
+          lineBuf = Buffer.alloc(0);
+          droppingOversizedLine = false;
+          start = nl + 1;
+          continue;
+        }
         if (!droppingOversizedLine) {
           const piece = slice.subarray(start, nl);
           const fullLine = lineBuf.length ? Buffer.concat([lineBuf, piece]) : piece;
@@ -763,9 +843,9 @@ async function searchRolloutFile(fullPath: string, filename: string, needleLower
         }
         start = nl + 1;
       }
-      if (offset < limit) await new Promise((r) => setImmediate(r));
+      if (offset < st.size) await new Promise((r) => setImmediate(r));
     }
-    if (hitEof && !droppingOversizedLine && lineBuf.length) return checkLine(lineBuf);
+    if (hitEof && (!skipFirstPartialLine || skippedFirst) && !droppingOversizedLine && lineBuf.length) return checkLine(lineBuf);
     return null;
   } finally {
     await fh.close().catch(() => {});
@@ -821,8 +901,16 @@ function broadcast(data: any) {
     try { client.send(text); } catch {}
   }
   for (const client of sseClients) {
-    if (client.writableEnded || client.destroyed) { sseClients.delete(client); continue; }
-    try { client.write(`data: ${text}\n\n`); } catch { sseClients.delete(client); }
+    if (client.writableEnded || client.destroyed) {
+      sseClients.delete(client);
+      continue;
+    }
+    if (client.writableLength > MAX_WS_BUFFERED_BYTES) {
+      try { client.destroy(); } catch {}
+      sseClients.delete(client);
+      continue;
+    }
+    try { client.write(`data: ${text}\n\n`); } catch { try { client.destroy(); } catch {} sseClients.delete(client); }
   }
 }
 
@@ -969,8 +1057,7 @@ const PROXIED_CWD_RPC_METHODS = new Set(["thread/start", "thread/fork", "thread/
 function validateProxiedRpcParams(method: string, params: any) {
   if (!PROXIED_CWD_RPC_METHODS.has(method)) return;
   if (typeof params.cwd === "string" && params.cwd.trim()) {
-    // Allow defaultCwd + configured browse/allowed roots (includes CODEX_WEBUI_ALLOWED_ROOTS) while rejecting outside/sensitive paths.
-    params.cwd = resolveBrowsePath(params.cwd, workspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
+    params.cwd = resolveBrowsePath(params.cwd, proxiedWorkspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
   }
   // Prevent proxied clients from self-authorizing arbitrary host images/skills/mentions via turn/start or turn/steer inputs.
   if ((method === "turn/start" || method === "turn/steer") && Array.isArray(params.input)) {
@@ -1106,6 +1193,18 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
         const cleanSection = Array.from(String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 60).join("");
         if (!cleanSection) throw new Error("Invalid section name");
         params = { name: cleanSection };
+      } else if (message.method === "threadSection/update") {
+        const sectionId = typeof params.sectionId === "string" ? params.sectionId.trim() : "";
+        if (!sectionId || sectionId.length > 256 || /[\u0000-\u001f\u007f]/.test(sectionId)) throw new Error("Invalid section id");
+        const cleanSection = Array.from(String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 60).join("");
+        if (!cleanSection) throw new Error("Invalid section name");
+        params = { sectionId, name: cleanSection };
+      } else if (message.method === "threadSection/delete") {
+        const sectionId = typeof params.sectionId === "string" ? params.sectionId.trim() : "";
+        if (!sectionId || sectionId.length > 256 || /[\u0000-\u001f\u007f]/.test(sectionId)) throw new Error("Invalid section id");
+        params = { sectionId };
+      } else if (message.method === "config/mcpServer/reload") {
+        params = {};
       } else if (message.method === "thread/section/move") {
         const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
         if (!cleanId || cleanId.length > 256 || /[\u0000-\u001f\u007f]/.test(cleanId)) throw new Error("Invalid thread id");
@@ -1211,7 +1310,10 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
         }
         recordThreadPathsFromRpc(result);
         recordReviewDiffsFromRpc(message.method, params, result);
-        recordAllowedImagesFromRpc(result);
+        const rpcThreadId = typeof params?.threadId === "string" ? params.threadId : "";
+        const allowParamCwd = !isProxied || PROXIED_CWD_RPC_METHODS.has(message.method);
+        const fallbackImgCwd = (rpcThreadId && threadCwds.get(rpcThreadId)) || (allowParamCwd && typeof params?.cwd === "string" && params.cwd.trim()) || defaultCwd;
+        recordAllowedImagesFromRpc(result, fallbackImgCwd);
         if (message.method === "mcpServerStatus/list") {
           return { type: "rpc/result", id, result: projectMcpServerStatusResult(result) };
         }
@@ -1831,6 +1933,14 @@ const server = createServer(async (req, res) => {
   }
   if (url.pathname === "/api/files/search") {
     if (!isReadMethod) { sendJson(res, 405, { error: "Method not allowed" }, { allow: "GET, HEAD" }); return; }
+    if (activeFileSearches >= MAX_CONCURRENT_FILE_SEARCHES) {
+      sendJson(res, 429, { error: "Search busy, try again" });
+      return;
+    }
+    activeFileSearches += 1;
+    let clientClosed = false;
+    const onClose = () => { clientClosed = true; };
+    res.on("close", onClose);
     try {
       const cwd = url.searchParams.get("cwd") || defaultCwd;
       const query = (url.searchParams.get("query") || "").slice(0, 256);
@@ -1840,14 +1950,14 @@ const server = createServer(async (req, res) => {
       const { workspace, canonicalAllowTempRoots } = resolveSafeSearchWorkspace(cwd, { allowedRoots: allowedWsRoots, allowTempRoots: tempAllowRoots });
       const items = await searchWorkspaceFiles(workspace, query, { allowedRoots: allowedWsRoots, allowTempRoots: tempAllowRoots, limit, includeEmpty });
       const trimmed = query.trim();
-      if (trimmed && items.length < limit && connected && !res.writableEnded && !res.destroyed) {
+      if (trimmed && items.length < limit && connected && !clientClosed && !res.writableEnded && !res.destroyed) {
         try {
           const cancelToken = `fz-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           const fz: any = await request("fuzzyFileSearch", { query: trimmed, roots: [workspace], cancellationToken: cancelToken }, 2500).catch(() => null);
           const caseInsensitive = process.platform === "win32";
           const seen = new Set(items.map((item: any) => caseInsensitive ? item.path.toLowerCase() : item.path));
           for (const entry of Array.isArray(fz?.files) ? fz.files : []) {
-            if (items.length >= limit) break;
+            if (items.length >= limit || clientClosed) break;
             if (typeof entry?.root === "string" && entry.root.trim()) {
               let entryRoot: string;
               try { entryRoot = realPath(entry.root); } catch { continue; }
@@ -1872,18 +1982,62 @@ const server = createServer(async (req, res) => {
           }
         } catch { /* Fallback to filesystem scan results. */ }
       }
-      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { cwd, query, items });
+      if (!clientClosed && !res.writableEnded && !res.destroyed) sendJson(res, 200, { cwd, query, items });
     } catch (error) {
-      if (!res.writableEnded && !res.destroyed) sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      if (!clientClosed && !res.writableEnded && !res.destroyed) sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      res.off("close", onClose);
+      activeFileSearches = Math.max(0, activeFileSearches - 1);
     }
     return;
   }
   if (url.pathname === "/api/files/upload") {
     const reply = (status: number, payload: object, extra: Record<string, string> = {}) => {
-      sendJson(res, status, payload, { allow: "POST", ...extra });
+      sendJson(res, status, payload, { allow: "POST, DELETE", ...extra });
     };
+    if (req.method === "DELETE") {
+      try {
+        const target = url.searchParams.get("path") || "";
+        if (!target || !isAbsolute(target) || isWindowsUnsafePath(target) || target.includes("\0")) return reply(400, { error: "Invalid attachment path" });
+        let rootStat;
+        try { rootStat = await lstat(uploadRoot); } catch { return reply(200, { removed: false }); }
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return reply(403, { error: "Upload directory is unavailable" });
+        if (process.platform !== "win32" && typeof process.getuid === "function" && rootStat.uid !== process.getuid()) {
+          return reply(403, { error: "Upload directory owner mismatch" });
+        }
+        const rawUploadRoot = resolve(uploadRoot);
+        const canonUploadRoot = realPath(rawUploadRoot);
+        const lexicalTarget = resolve(target);
+        const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+        const lexicallyInsideRaw = isInsideCanonicalRoot(lexicalTarget, rawUploadRoot) && !samePath(lexicalTarget, rawUploadRoot);
+        const lexicallyInsideCanon = isInsideCanonicalRoot(lexicalTarget, canonUploadRoot) && !samePath(lexicalTarget, canonUploadRoot);
+        if (!lexicallyInsideRaw && !lexicallyInsideCanon) {
+          return reply(403, { error: "Path outside upload directory" });
+        }
+        let targetStat;
+        try { targetStat = await lstat(lexicalTarget); } catch { return reply(200, { removed: false }); }
+        if (targetStat.isSymbolicLink() || !targetStat.isFile()) return reply(403, { error: "Invalid attachment target" });
+        const canonTarget = realPath(lexicalTarget);
+        if (!isInsideCanonicalRoot(canonTarget, canonUploadRoot) || samePath(canonTarget, canonUploadRoot)) {
+          return reply(403, { error: "Path outside upload directory" });
+        }
+        const parentDir = resolve(canonTarget, "..");
+        const grandParent = resolve(parentDir, "..");
+        if (samePath(grandParent, canonUploadRoot) && basename(parentDir).startsWith("attachment-")) {
+          const pStat = await lstat(parentDir);
+          if (pStat.isSymbolicLink() || !pStat.isDirectory()) return reply(403, { error: "Invalid attachment directory" });
+          await rm(parentDir, { recursive: true, force: true });
+          return reply(200, { removed: true });
+        }
+        await rm(canonTarget, { force: true });
+        return reply(200, { removed: true });
+      } catch {
+        return reply(500, { error: "Could not remove attachment" });
+      }
+    }
     if (req.method !== "POST") return reply(405, { error: "Method not allowed" });
-    if (req.headers["content-type"] !== "application/octet-stream") {
+    const ct = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (ct !== "application/octet-stream") {
       return reply(415, { error: "Expected a binary file upload" });
     }
     const maxBytes = 25 * 1024 * 1024;
@@ -1891,27 +2045,34 @@ const server = createServer(async (req, res) => {
     if (/[\u0000-\u001f\u007f]/.test(rawName) || !isSafeUploadFilename(rawName)) {
       return reply(400, { error: "Invalid file name" });
     }
-    const declaredLength = Math.max(0, Number(req.headers["content-length"]) || 0);
+    const hasContentLength = req.headers["content-length"] !== undefined;
+    const declaredLength = hasContentLength ? Math.max(0, Number(req.headers["content-length"]) || 0) : 0;
     if (declaredLength > maxBytes) {
       req.destroy();
       return reply(413, { error: "Files must be 25 MB or smaller" }, { connection: "close" });
     }
-    const reserve = declaredLength || maxBytes;
-    const currentUploadBytes = await pruneUploadDirAsync(inFlightUploadBytes + reserve);
-    if (currentUploadBytes + inFlightUploadBytes + reserve > UPLOAD_DIR_MAX_BYTES) {
-      req.destroy();
-      return reply(507, { error: "Upload storage limit reached" }, { connection: "close" });
-    }
+    const reserve = hasContentLength ? declaredLength : (4 * 1024 * 1024);
+    let reserved = reserve;
+    inFlightUploadBytes += reserved;
+    let currentUploadBytes = 0;
     let directory: string | undefined;
     let filePath: string | undefined;
     let writeStream: ReturnType<typeof createWriteStream> | undefined;
-    let reserved = reserve;
-    inFlightUploadBytes += reserved;
     const timer = setTimeout(() => { req.destroy(new Error("Upload timed out")); }, UPLOAD_TIMEOUT_MS);
     try {
+      currentUploadBytes = await pruneUploadDirAsync(inFlightUploadBytes);
+      if (currentUploadBytes + inFlightUploadBytes > UPLOAD_DIR_MAX_BYTES) {
+        req.destroy();
+        return reply(507, { error: "Upload storage limit reached" }, { connection: "close" });
+      }
       await mkdir(uploadRoot, { recursive: true, mode: 0o700 });
-      if (!(await lstat(uploadRoot)).isDirectory()) throw new Error("Upload directory is unavailable");
-      directory = await mkdtemp(join(uploadRoot, "attachment-"));
+      const rootStat = await lstat(uploadRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error("Upload directory is unavailable");
+      if (process.platform !== "win32" && typeof process.getuid === "function" && rootStat.uid !== process.getuid()) {
+        throw new Error("Upload directory owner mismatch");
+      }
+      const canonRoot = realPath(resolve(uploadRoot));
+      directory = await mkdtemp(join(canonRoot, "attachment-"));
       filePath = join(directory, rawName);
       writeStream = createWriteStream(filePath, { flags: "wx", mode: 0o600 });
       let size = 0;
@@ -1945,7 +2106,7 @@ const server = createServer(async (req, res) => {
       await new Promise<void>((resEnd, rejEnd) => {
         writeStream!.end((err?: Error | null) => err ? rejEnd(err) : resEnd());
       });
-      if (!req.complete || req.destroyed) {
+      if (!req.complete || req.aborted || (hasContentLength && size !== declaredLength)) {
         await rm(directory, { recursive: true, force: true }).catch(() => {});
         reply(400, { error: "Upload aborted before completion" });
         return;
@@ -1973,11 +2134,41 @@ const server = createServer(async (req, res) => {
         allowedRoots: isProxiedRequest(req) ? proxiedFileRoots : fileRoots,
         allowTempRoots: tempAllowRoots,
       });
+      const safeAsciiName = file.filename.replace(/[^\x20-\x7e]|["\\]/g, "_").trim() || "download";
+      const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+      const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+      if (rangeMatch && file.size > 0) {
+        const start = rangeMatch[1] ? Number(rangeMatch[1]) : Math.max(0, file.size - Number(rangeMatch[2] || 0));
+        const end = rangeMatch[1] && rangeMatch[2] ? Math.min(file.size - 1, Number(rangeMatch[2])) : file.size - 1;
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= file.size) {
+          res.writeHead(416, { ...SECURITY_HEADERS, "content-range": `bytes */${file.size}` });
+          res.end();
+          return;
+        }
+        res.writeHead(206, {
+          ...SECURITY_HEADERS,
+          "accept-ranges": "bytes",
+          "content-type": "application/octet-stream",
+          "content-range": `bytes ${start}-${end}/${file.size}`,
+          "content-length": String(end - start + 1),
+          "content-disposition": `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${encodeContentDispositionFilename(file.filename)}`,
+          "cache-control": "no-store",
+          "cross-origin-resource-policy": "same-origin",
+        });
+        const stream = createReadStream(file.path, { start, end });
+        const stopStream = () => stream.destroy();
+        stream.on("error", () => res.destroy());
+        req.on("aborted", stopStream);
+        res.on("close", stopStream);
+        stream.pipe(res);
+        return;
+      }
       res.writeHead(200, {
         ...SECURITY_HEADERS,
+        "accept-ranges": "bytes",
         "content-type": "application/octet-stream",
         "content-length": String(file.size),
-        "content-disposition": `attachment; filename="download"; filename*=UTF-8''${encodeContentDispositionFilename(file.filename)}`,
+        "content-disposition": `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${encodeContentDispositionFilename(file.filename)}`,
         "cache-control": "no-store",
         "cross-origin-resource-policy": "same-origin",
       });
@@ -2150,7 +2341,8 @@ const server = createServer(async (req, res) => {
 const sseKeepalive = setInterval(() => {
   for (const client of sseClients) {
     if (client.writableEnded || client.destroyed) { sseClients.delete(client); continue; }
-    try { client.write(": keepalive\n\n"); } catch { sseClients.delete(client); }
+    if (client.writableLength > MAX_WS_BUFFERED_BYTES) { try { client.destroy(); } catch {} sseClients.delete(client); continue; }
+    try { client.write(": keepalive\n\n"); } catch { try { client.destroy(); } catch {} sseClients.delete(client); }
   }
 }, 25_000);
 sseKeepalive.unref();
@@ -2240,7 +2432,7 @@ terminalWss.on("connection", (client, req) => {
   let terminal: ReturnType<typeof createTerminalSession> | null = null;
   try {
     const url = new URL(req.url || "/terminal", "http://localhost");
-    const cwd = resolveTerminalCwd(url.searchParams.get("cwd"), workspaceRoots, defaultCwd);
+    const cwd = resolveTerminalCwd(url.searchParams.get("cwd"), workspaceRoots, defaultCwd, { allowTempRoots: tempAllowRoots });
     terminal = createTerminalSession({
       cwd,
       cols: 100,

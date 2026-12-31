@@ -65,7 +65,7 @@ __STYLES__
       </div>
     </div>
     <div class="sidebar-top">
-      <button class="sidebar-row new-task" id="newTask" type="button"><span class="icon-slot" data-icon="plus"></span><span>New chat</span><kbd>⌘K</kbd></button>
+      <button class="sidebar-row new-task" id="newTask" type="button"><span class="icon-slot" data-icon="plus"></span><span>New chat</span><kbd data-shortcut="K">⌘K</kbd></button>
     </div>
     <div class="sidebar-scroll">
       <span id="projectName" hidden>codex-webui</span><span id="projectPath" hidden>~/projects/codex-webui</span>
@@ -148,7 +148,7 @@ __STYLES__
             <div class="model-picker composer-model-control" id="modelPicker" data-composer-control="model">
               <button type="button" class="composer-text-button model-trigger" id="modelButton" data-codex-intelligence-trigger aria-haspopup="menu" aria-expanded="false"><span id="modelLabel">Loading models…</span><span id="effortLabel">Medium</span><span class="icon-slot chevron" data-icon="chevronDown"></span></button>
               <div class="model-menu" id="modelMenu" role="menu" hidden></div>
-              <select id="effortSelect" class="sr-only" aria-label="Reasoning effort"><option value="medium">medium</option></select>
+              <select id="effortSelect" class="sr-only" aria-label="Reasoning effort"><option value="medium">Medium</option></select>
             </div>
           </div>
           <div class="composer-right">
@@ -245,23 +245,23 @@ __STYLES__
       </section>
       <section class="summary-section">
         <h2 class="summary-section-title">Scheduled</h2>
-        <div class="summary-empty">Scheduled task data requires the native desktop bridge.</div>
+        <div class="summary-empty">No scheduled tasks</div>
       </section>
       <section class="summary-section">
         <h2 class="summary-section-title">Computer Use</h2>
-        <div class="summary-empty">Computer Use controls require the native desktop bridge.</div>
+        <div class="summary-empty">Not configured</div>
       </section>
       <section class="summary-section">
         <h2 class="summary-section-title">Plan</h2>
-        <div class="summary-empty" id="summaryPlan">Plan data is not exposed by app-server.</div>
+        <div class="summary-empty" id="summaryPlan">Plan mode is off</div>
       </section>
       <section class="summary-section">
         <h2 class="summary-section-title">Side tasks</h2>
-        <div class="summary-empty" id="summarySideTasks">Side task data requires the native desktop bridge.</div>
+        <div class="summary-empty" id="summarySideTasks">No side tasks</div>
       </section>
       <section class="summary-section">
         <h2 class="summary-section-title">Sources</h2>
-        <div class="summary-empty" id="summarySource">Conversation source data is not exposed by app-server.</div>
+        <div class="summary-empty" id="summarySource">Local workspace</div>
       </section>
     </div>
   </aside>
@@ -290,9 +290,9 @@ __STYLES__
       <div class="settings-search"><span class="icon-slot" data-icon="search"></span><input id="settingsSearch" type="search" aria-label="Search settings" placeholder="Search settings…" autocomplete="off" enterkeyhint="search"><button class="settings-search-clear icon-button small" id="clearSettingsSearch" type="button" aria-label="Clear settings search" hidden><span class="icon-slot" data-icon="x"></span></button></div>
       <div class="settings-nav-scroll" id="settingsNavScroll">
         <section class="settings-nav-group" data-settings-group="personal"><h2>Personal</h2><button type="button" class="active" data-settings-page="general-settings"><span class="icon-slot" data-icon="wrench"></span><span>General</span></button><button type="button" data-settings-page="appearance"><span class="icon-slot" data-icon="monitor"></span><span>Appearance</span></button><button type="button" data-settings-page="agent"><span class="icon-slot" data-icon="terminal"></span><span>Configuration</span></button><button type="button" data-settings-page="profile"><span class="icon-slot" data-icon="userRound"></span><span>Profile</span></button><button type="button" data-settings-page="keyboard-shortcuts"><span class="icon-slot" data-icon="command"></span><span>Keyboard shortcuts</span></button></section>
-        <section class="settings-nav-group" data-settings-group="integrations" data-settings-stub><h2>Integrations</h2><button type="button" data-settings-page="plugins-settings"><span class="icon-slot" data-icon="wrench"></span><span>Plugins</span></button><button type="button" data-settings-page="skills-settings"><span class="icon-slot" data-icon="file"></span><span>Skills</span></button><button type="button" data-settings-page="browser-use"><span class="icon-slot" data-icon="globe"></span><span>Browser</span></button><button type="button" data-settings-page="computer-use"><span class="icon-slot" data-icon="monitor"></span><span>Computer use</span></button></section>
+        <section class="settings-nav-group" data-settings-group="integrations"><h2>Integrations</h2><button type="button" data-settings-page="plugins-settings"><span class="icon-slot" data-icon="wrench"></span><span>Plugins</span></button><button type="button" data-settings-page="skills-settings"><span class="icon-slot" data-icon="file"></span><span>Skills</span></button><button type="button" data-settings-page="browser-use" data-settings-stub><span class="icon-slot" data-icon="globe"></span><span>Browser</span></button><button type="button" data-settings-page="computer-use" data-settings-stub><span class="icon-slot" data-icon="monitor"></span><span>Computer use</span></button></section>
         <section class="settings-nav-group" data-settings-group="coding" data-settings-stub><h2>Coding</h2><button type="button" data-settings-page="connections"><span class="icon-slot" data-icon="monitor"></span><span>Connections</span></button><button type="button" data-settings-page="cloud-settings"><span class="icon-slot" data-icon="globe"></span><span>Cloud preferences</span></button><button type="button" data-settings-page="cloud-environments"><span class="icon-slot" data-icon="globe"></span><span>Cloud environments</span></button><button type="button" data-settings-page="code-review"><span class="icon-slot" data-icon="fileDiff"></span><span>Code review</span></button><button type="button" data-settings-page="git-settings"><span class="icon-slot" data-icon="gitBranch"></span><span>Git</span></button><button type="button" data-settings-page="hooks-settings"><span class="icon-slot" data-icon="wrench"></span><span>Hooks</span></button><button type="button" data-settings-page="worktrees"><span class="icon-slot" data-icon="list"></span><span>Worktrees</span></button></section>
-        <section class="settings-nav-group" data-settings-group="archived" data-settings-stub><h2>Archived</h2><button type="button" data-settings-page="data-controls"><span class="icon-slot" data-icon="list"></span><span>Archived chats</span></button></section>
+        <section class="settings-nav-group" data-settings-group="archived"><h2>Archived</h2><button type="button" data-settings-page="data-controls"><span class="icon-slot" data-icon="archive"></span><span>Archived chats</span></button></section>
         <div class="settings-nav-empty" id="settingsNavEmpty" hidden>No results found</div>
       </div>
     </aside>
@@ -322,8 +322,8 @@ __STYLES__
         <label class="settings-row settings-select-row"><span><strong>Theme</strong><small>Color scheme</small></span><select class="settings-select" id="themeSelect"><option value="system">System default</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
         <label class="settings-row settings-select-row"><span><strong>Language</strong><small>Interface language</small></span><select class="settings-select" id="languageSelect"><option value="system">System default</option><option value="zh-CN">简体中文</option><option value="en">English</option></select></label>
       </section>
-      <section class="settings-page" data-settings-content="profile" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Profile</h1><button class="settings-close-btn icon-button" type="button" data-close-settings aria-label="Close settings" title="Close settings"><span class="icon-slot" data-icon="x"></span></button></header><div class="settings-account-identity"><span class="account-avatar account-initials" id="settingsAccountAvatar">?</span><span><strong id="settingsAccountName">Settings</strong><small id="settingsAccountMeta"></small></span></div></section>
-      <section class="settings-page" data-settings-content="keyboard-shortcuts" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Keyboard shortcuts</h1><button class="settings-close-btn icon-button" type="button" data-close-settings aria-label="Close settings" title="Close settings"><span class="icon-slot" data-icon="x"></span></button></header><div class="shortcut-row"><span>New chat</span><kbd>⌘ K</kbd></div><div class="shortcut-row"><span>Toggle bottom panel</span><kbd>⌘ J</kbd></div></section>
+      <section class="settings-page" data-settings-content="profile" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Profile</h1><button class="settings-close-btn icon-button" type="button" data-close-settings aria-label="Close settings" title="Close settings"><span class="icon-slot" data-icon="x"></span></button></header><div class="settings-account-identity"><span class="account-avatar account-initials" id="settingsAccountAvatar">?</span><span><strong id="settingsAccountName">Settings</strong><small id="settingsAccountMeta"></small></span></div><div class="settings-section-title settings-section-spaced">Usage</div><div id="settingsAccountUsage"></div></section>
+      <section class="settings-page" data-settings-content="keyboard-shortcuts" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1>Keyboard shortcuts</h1><button class="settings-close-btn icon-button" type="button" data-close-settings aria-label="Close settings" title="Close settings"><span class="icon-slot" data-icon="x"></span></button></header><div class="shortcut-row"><span>New chat</span><kbd data-shortcut="K">⌘ K</kbd></div><div class="shortcut-row"><span>Toggle sidebar</span><kbd data-shortcut="B">⌘ B</kbd></div><div class="shortcut-row"><span>Search chats</span><kbd data-shortcut="F">⌘ F</kbd></div><div class="shortcut-row"><span>Toggle bottom panel</span><kbd data-shortcut="J">⌘ J</kbd></div></section>
       <section class="settings-page" data-settings-content="placeholder" hidden><header class="settings-page-heading"><button class="settings-mobile-back icon-button" type="button" aria-label="Back to settings"><span class="icon-slot" data-icon="chevronLeft"></span></button><h1 id="settingsPlaceholderTitle"></h1><button class="settings-close-btn icon-button" type="button" data-close-settings aria-label="Close settings" title="Close settings"><span class="icon-slot" data-icon="x"></span></button></header><small id="settingsPlaceholderDescription" hidden></small><div id="settingsPlaceholderRows"></div></section>
     </div>
   </div>
@@ -343,6 +343,11 @@ __STYLES__
   <div class="image-viewer-card">
     <div class="image-viewer-toolbar">
       <div class="image-viewer-heading"><strong id="imageViewerTitle">Image</strong><span id="imageViewerPath"></span></div>
+      <div class="image-zoom-controls" role="group" aria-label="Zoom controls">
+        <button class="icon-button small" id="imageZoomOut" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+        <button class="image-zoom-reset" id="imageZoomReset" type="button" title="Reset zoom" aria-label="Reset zoom">100%</button>
+        <button class="icon-button small" id="imageZoomIn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+      </div>
       <a class="image-viewer-original" id="imageViewerOriginal" target="_blank" rel="noopener noreferrer">Open original</a>
       <button class="icon-button" id="closeImageViewer" type="button" aria-label="Close image viewer"><span class="icon-slot" data-icon="x"></span></button>
     </div>
@@ -439,6 +444,6 @@ __STYLES__
     <form method="dialog" class="action-sheet-cancel-form"><button type="submit" value="cancel" class="action-sheet-cancel" autofocus>Cancel</button></form>
   </div>
 </dialog>
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="toast" id="toast" popover="manual" role="status" aria-live="polite"></div>
 </body>
 </html>

@@ -2,7 +2,7 @@ import { readdir } from 'node:fs/promises';
 import { basename, relative, resolve, sep } from 'node:path';
 import { isSensitiveBasename, isSensitivePath, isWindowsUnsafePath, realPath, resolveAllowTempRoots } from './security-paths.js';
 
-export const SEARCH_SKIPPED_DIRECTORIES = new Set(['.git', '.hg', '.svn', 'node_modules', '.next', 'dist', 'build', 'coverage', '.cache', '.turbo', 'vendor']);
+export const SEARCH_SKIPPED_DIRECTORIES = new Set(['.git', '.hg', '.svn', 'node_modules', '.next', 'dist', 'build', 'coverage', '.cache', '.turbo', 'vendor', 'target', 'out', '__pycache__', '.venv', 'venv', 'bin', 'obj', 'pods', 'deriveddata']);
 
 const MAX_SEARCH_VISITED = 15000;
 
@@ -120,7 +120,9 @@ export async function searchWorkspaceFiles(root, query, options = {}) {
         if (isSkippedDirectoryName(entry.name) || isSensitivePath(fullPath, { canonicalAllowTempRoots })) continue;
         queue.push(fullPath);
         if (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle)) matches.push({ path: relativePath, kind: 'folder' });
-      } else if (entry.isFile() && !isSensitiveBasename(entry.name) && !isSensitivePath(fullPath, { canonicalAllowTempRoots }) && (entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle))) {
+      } else if (entry.isFile()) {
+        if (!(entry.name.toLowerCase().includes(needle) || relativePath.toLowerCase().includes(needle))) continue;
+        if (isSensitiveBasename(entry.name) || isSensitivePath(fullPath, { canonicalAllowTempRoots })) continue;
         matches.push({ path: relativePath, kind: 'file' });
       }
     }

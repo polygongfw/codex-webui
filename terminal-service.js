@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { realPath } from './security-paths.js';
+import { isSensitivePath, isWindowsUnsafePath, realPath, resolveAllowTempRoots } from './security-paths.js';
 
 const require = createRequire(import.meta.url);
 let helperPrepared = false;
@@ -21,14 +21,15 @@ export function normalizeTerminalResize(message) {
   return { cols, rows };
 }
 
-export function resolveTerminalCwd(requested, allowedRoots, fallback) {
+export function resolveTerminalCwd(requested, allowedRoots, fallback, options = {}) {
   let canonicalFallback;
   try { canonicalFallback = realPath(resolve(fallback)); }
   catch { canonicalFallback = resolve(fallback); }
-  if (typeof requested !== 'string' || !requested.trim()) return canonicalFallback;
+  if (typeof requested !== 'string' || !requested.trim() || isWindowsUnsafePath(requested)) return canonicalFallback;
   try {
     const candidate = realPath(resolve(requested));
-    if (!statSync(candidate).isDirectory()) return canonicalFallback;
+    const canonicalAllowTempRoots = resolveAllowTempRoots(options.allowTempRoots || []);
+    if (!statSync(candidate).isDirectory() || isSensitivePath(candidate, { canonicalAllowTempRoots })) return canonicalFallback;
     const roots = [];
     for (const root of allowedRoots || []) {
       try { roots.push(realPath(resolve(root))); } catch { /* Skip unavailable roots. */ }
@@ -64,6 +65,7 @@ export function createTerminalSession({ cwd, cols = 100, rows = 24, onData, onEx
       cwd,
       env: process.env,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      windowsHide: true,
     });
   } catch (error) {
     queueMicrotask(() => finish(1, null, error));

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { agentMessageText, isImageReference, itemImageReferences, localDownloadUrl, localImageUrl, parseFileReference, renderAssistantMarkdown, renderItemImages } from "../public/rendering.js";
+import { agentMessageText, isImageReference, itemImageReferences, localDownloadUrl, localImageUrl, parseFileReference, renderAssistantMarkdown, renderFileMarkdown, renderItemImages } from "../public/rendering.js";
 import { highlightCodeLines, parseCodexThreadLink, splitStableMarkdownPrefix, splitUserMessageLinks } from "../public/rendering-core.js";
 
 describe("assistant Markdown and LaTeX rendering", () => {
@@ -227,5 +227,47 @@ describe("assistant Markdown and LaTeX rendering", () => {
     const proseHtml = renderAssistantMarkdown("text href=file:///tmp/a.txt more");
     expect(proseHtml).toContain("href=file:///tmp/a.txt");
     expect(proseHtml).not.toContain('href="file:///tmp/a.txt"');
+  });
+
+  test("renders GFM task checkboxes, wraps tables for horizontal scrolling, and rejects backticks in fence info strings", () => {
+    const html = renderAssistantMarkdown("- [x] Done item\n- [ ] Todo item\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```js`notfence\nhello");
+    expect(html).toContain('<input type="checkbox" class="task-list-checkbox" disabled="" checked="">');
+    expect(html).toContain('<input type="checkbox" class="task-list-checkbox" disabled="">');
+    expect(html).toContain('<div class="table-scroll"><table>');
+    expect(html).not.toContain("<pre");
+    expect(html).not.toContain('class="language-js`notfence"');
+    // Raw injected input elements outside task list items must be stripped.
+    expect(renderAssistantMarkdown('<input type="text" onfocus="alert(1)">')).not.toContain("onfocus=");
+    expect(renderAssistantMarkdown('<input type="text">')).not.toContain("<input");
+    expect(renderAssistantMarkdown('<input type="checkbox" checked>')).not.toContain("<input");
+    expect(renderAssistantMarkdown('<textarea><input type="checkbox" checked></textarea>')).not.toContain("<input");
+    // Attribute breakout XSS vectors must remain safely quoted inside title and never spawn live elements.
+    const { JSDOM } = require("jsdom");
+    const checkNoLiveXss = (html: string) => {
+      const dom = new JSDOM(`<!doctype html><body>${html}</body>`);
+      const body = dom.window.document.body;
+      expect(body.querySelectorAll("svg,img,script,iframe,input:not(.task-list-checkbox)").length).toBe(0);
+      expect(body.querySelectorAll("[onload],[onerror],[onfocus],[onclick]").length).toBe(0);
+      return body;
+    };
+    const svgAttr = renderAssistantMarkdown('<p title="<input type=checkbox><svg onload=alert(1)>">hi</p>');
+    expect(checkNoLiveXss(svgAttr).querySelector("p")?.getAttribute("title")).toBe("<input type=checkbox><svg onload=alert(1)>");
+    const tblAttr = renderAssistantMarkdown('<p title="<table></table><svg onload=alert(1)>">hi</p>');
+    expect(checkNoLiveXss(tblAttr).querySelector("p")?.getAttribute("title")).toBe("<table></table><svg onload=alert(1)>");
+    expect(tblAttr).not.toContain('class="table-scroll"');
+    // data-type and checked="false" must not become checked task checkboxes.
+    expect(renderAssistantMarkdown('<ul><li><input type="text" data-type="checkbox"></li></ul>')).not.toContain("<input");
+    expect(renderAssistantMarkdown('<ul><li><input type="checkbox" checked="false"></li></ul>')).not.toContain("checked=");
+    // Nested tables should only wrap the outermost table.
+    const nested = renderAssistantMarkdown("<table><tr><td><table><tr><td>in</td></tr></table></td></tr></table>");
+    expect(nested.match(/class="table-scroll"/g)?.length).toBe(1);
+    // Tab-indented ``` line must be an indented code block, not a fence opener.
+    const tabIndented = renderAssistantMarkdown("\t```js\n\tconst a = 1;");
+    expect(tabIndented).not.toContain('class="language-js"');
+    // renderFileMarkdown must enforce the same XSS and wrapping guarantees.
+    const fileHtml = renderFileMarkdown('- [x] Done\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n<a href="https://example.com" title="<input type=checkbox><img src=x onerror=alert(1)>">x</a>');
+    expect(fileHtml).toContain('class="task-list-checkbox"');
+    expect(fileHtml).toContain('<div class="table-scroll"><table>');
+    expect(checkNoLiveXss(fileHtml).querySelector("a")?.getAttribute("title")).toBe("<input type=checkbox><img src=x onerror=alert(1)>");
   });
 });

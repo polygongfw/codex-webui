@@ -374,4 +374,34 @@ describe("Desktop-style live session reader", () => {
     expect(st.turn.items[3]).toMatchObject({ id: "img-1", type: "imageView", path: "file:///C:/tmp/shot.png", status: "completed" });
     expect(st.turn.items).toHaveLength(4);
   });
+
+  test("falls back cleanly to full async reread when incremental append exceeds line cap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-usage-full-fallback-"));
+    const path = join(dir, "rollout.jsonl");
+    const store = new LiveSessionStore();
+    try {
+      writeFileSync(path,
+        line("event_msg", { type: "task_started", turn_id: "tf1", started_at: 100 })
+        + line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 50, total_tokens: 150 }, last_token_usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 50, total_tokens: 150 }, model_context_window: 8000 } }),
+      );
+      const first = await store.readUsageAsync(path);
+      expect(first.turnUsage.tf1.totalTokens).toBe(150);
+      const filler = line("event_msg", { type: "user_message", message: "tick" }).repeat(4200);
+      appendFileSync(path,
+        filler
+        + line("event_msg", { type: "task_complete", turn_id: "tf1", completed_at: 105 })
+        + line("event_msg", { type: "task_started", turn_id: "tf2", started_at: 110 })
+        + line("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 400, cached_input_tokens: 100, output_tokens: 150, total_tokens: 550 }, last_token_usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 100, total_tokens: 400 }, model_context_window: 8000 } }),
+      );
+      const second = await store.readUsageAsync(path);
+      expect(second.turnUsage.tf1.totalTokens).toBe(150);
+      expect(second.turnUsage.tf2.totalTokens).toBe(400);
+      expect(second.tokenUsage.total.totalTokens).toBe(550);
+      expect(store.read(path)).toMatchObject({ active: true });
+      appendFileSync(path, line("event_msg", { type: "task_complete", turn_id: "tf2", completed_at: 120 }));
+      expect(store.read(path)).toMatchObject({ active: false, turn: null });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

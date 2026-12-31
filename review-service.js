@@ -14,14 +14,31 @@ const inside = (path, root) => {
   return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
 };
 
+function killGitChild(child) {
+  if (process.platform === "win32" && child.pid) {
+    try {
+      const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true });
+      killer.on("error", () => { try { child.kill("SIGKILL"); } catch {} });
+      return;
+    } catch {}
+  }
+  try { child.kill("SIGKILL"); } catch {}
+}
+
 function runGit(cwd, args, input) {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn("git", args, { cwd, stdio: ["pipe", "pipe", "pipe"], shell: false });
+    const child = spawn("git", args, { cwd, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true });
     let stdout = Buffer.alloc(0);
     let stderr = Buffer.alloc(0);
     let outBytes = 0;
     let errBytes = 0;
     let settled = false;
+    let killed = false;
+    const abortChild = () => {
+      if (killed) return;
+      killed = true;
+      killGitChild(child);
+    };
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
@@ -30,15 +47,17 @@ function runGit(cwd, args, input) {
       else resolvePromise(value);
     };
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      abortChild();
       finish(new Error(`git ${args.join(" ")} timed out`));
     }, GIT_TIMEOUT_MS);
     child.on("error", (err) => finish(err));
     child.stdin.on("error", () => {});
     child.stdout.on("data", (chunk) => {
+      if (settled) return;
       outBytes += chunk.length;
       if (outBytes > GIT_MAX_OUTPUT_BYTES) {
-        child.kill("SIGKILL");
+        abortChild();
+        child.stdout.destroy();
         finish(new Error(`git ${args.join(" ")} output exceeded limit`));
         return;
       }

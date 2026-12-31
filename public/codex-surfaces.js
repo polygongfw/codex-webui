@@ -179,6 +179,10 @@ export function parseUnifiedDiff(diff = "") {
       file.hunks.push(hunk);
       continue;
     }
+    if (!hunk && (raw.startsWith("+") || raw.startsWith("-") || raw.startsWith(" "))) {
+      hunk = { header: "@@", lines: [] };
+      file.hunks.push(hunk);
+    }
     if (!hunk) continue;
     let type = "context";
     if (raw[0] === "+") { type = "add"; file.linesAdded++; linesAdded++; }
@@ -216,7 +220,7 @@ export function unifiedDiffFromFileChanges(changes = [], { cwd = "" } = {}) {
       continue;
     }
     const kind = fileChangeKind(change);
-    const hasHunk = /^@@ /m.test(diff);
+    const hasHunk = /^@@(?:\s|$)/m.test(diff);
     const hasHeaders = /^--- /m.test(diff) && /^\+\+\+ /m.test(diff);
     const oldPath = kind === "add" ? "/dev/null" : `a/${path}`;
     const newPath = kind === "delete" ? "/dev/null" : `b/${path}`;
@@ -225,6 +229,9 @@ export function unifiedDiffFromFileChanges(changes = [], { cwd = "" } = {}) {
     if (!hasHunk && !hasHeaders && (kind === "add" || kind === "delete")) {
       hunkBody = wrapRawContentHunk(rawDiff, kind === "add" ? "+" : "-");
       modeLine = kind === "add" ? "new file mode 100644\n" : "deleted file mode 100644\n";
+    } else if (!hasHunk && !hasHeaders && kind === "update") {
+      const normalizedBody = rawDiff.replace(/\r\n/g, "\n").trimEnd();
+      hunkBody = `@@\n${normalizedBody}`;
     }
     const metadata = hasHeaders
       ? hunkBody

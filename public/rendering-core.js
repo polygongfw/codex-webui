@@ -497,7 +497,7 @@ function renderMath(source, nonce, protectedBlocks = []) {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (!inFence) {
-      const open = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+      const open = line.match(/^ {0,3}(`{3,})([^`]*)$/) || line.match(/^ {0,3}(~{3,})(.*)$/);
       if (open) {
         inFence = open[1];
         fenceLang = open[2] || "";
@@ -516,7 +516,7 @@ function renderMath(source, nonce, protectedBlocks = []) {
       }
       out.push(line);
     } else {
-      const closeRe = new RegExp(`^\\s{0,3}${inFence[0]}{${inFence.length},}\\s*$`);
+      const closeRe = new RegExp(`^ {0,3}${inFence[0]}{${inFence.length},}\\s*$`);
       if (closeRe.test(line)) {
         out.push(stash(protectedBlocks, nonce, renderCodeBlock(fenceLang, fenceLines.join("\n"))));
         inFence = null;
@@ -603,6 +603,49 @@ function sanitizeHtml(html) {
   return escapeHtml(String(html || ""));
 }
 
+function sanitizeMarkdownToHtml(html, options) {
+  const purify = getDomPurify();
+  if (!purify) return escapeHtml(String(html || ""));
+  const frag = purify.sanitize(html, { ...options, RETURN_DOM_FRAGMENT: true });
+  if (!frag || typeof frag.querySelectorAll !== "function" || !frag.ownerDocument) {
+    return escapeHtml(String(html || ""));
+  }
+  for (const el of [...frag.querySelectorAll("[type],[disabled],[checked]")]) {
+    if (el.tagName !== "INPUT") {
+      el.removeAttribute("type");
+      el.removeAttribute("disabled");
+      el.removeAttribute("checked");
+    }
+  }
+  for (const input of [...frag.querySelectorAll("input")]) {
+    const parent = input.parentElement;
+    const isLeading = parent?.firstElementChild === input && (!input.previousSibling || !String(input.previousSibling.textContent || "").trim());
+    const inTaskLi = isLeading && (parent?.tagName === "LI" || (parent?.tagName === "P" && parent.parentElement?.tagName === "LI" && parent.parentElement.firstElementChild === parent));
+    const isCheckbox = (input.getAttribute("type") || "").toLowerCase() === "checkbox";
+    if (!inTaskLi || !isCheckbox) {
+      input.remove();
+      continue;
+    }
+    const rawChecked = input.getAttribute("checked");
+    const isChecked = input.hasAttribute("checked") && String(rawChecked || "").toLowerCase() !== "false";
+    for (const attr of [...input.attributes]) input.removeAttribute(attr.name);
+    input.setAttribute("type", "checkbox");
+    input.setAttribute("class", "task-list-checkbox");
+    input.setAttribute("disabled", "");
+    if (isChecked) input.setAttribute("checked", "");
+  }
+  for (const table of [...frag.querySelectorAll("table")]) {
+    if (table.parentElement?.classList?.contains("table-scroll")) continue;
+    if (table.parentElement?.closest?.("table")) continue;
+    const wrapper = frag.ownerDocument.createElement("div");
+    wrapper.className = "table-scroll";
+    table.parentNode?.insertBefore(wrapper, table);
+    wrapper.appendChild(table);
+  }
+  const container = frag.ownerDocument.createElement("div");
+  container.appendChild(frag);
+  return container.innerHTML;
+}
 export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
   const stripped = stripAgentInternalMarkup(source);
   const nonce = makeStashNonce(stripped);
@@ -611,7 +654,12 @@ export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
   const text = protectCodexFileCitations(padCjkEmphasis(protectedText), cwd, nonce, protectedBlocks);
   let html = md.parse(text, { async: false });
   const localLinks = protectLocalProtocolLinks(html);
-  html = localLinks.restore(sanitizeHtml(localLinks.html));
+  const assistantOpts = {
+    ...SANITIZE_OPTIONS,
+    ADD_ATTR: [...SANITIZE_OPTIONS.ADD_ATTR, "type", "disabled", "checked"],
+    FORBID_TAGS: SANITIZE_OPTIONS.FORBID_TAGS.filter((tag) => tag !== "input"),
+  };
+  html = localLinks.restore(sanitizeMarkdownToHtml(localLinks.html, assistantOpts));
   // Transform untrusted Markdown images/links BEFORE restoring stashed code/KaTeX/citations
   // so renderLinks/renderImages never re-process already-rendered HTML or code blocks.
   html = renderLinks(renderImages(html, cwd), cwd);
@@ -625,11 +673,10 @@ export function renderAssistantMarkdown(source = "", { cwd = "" } = {}) {
 
 export function renderFileMarkdown(source) {
   const html = fileMd.parse(source, { async: false });
-  const purify = getDomPurify();
-  if (!purify) return escapeHtml(String(source || ""));
-  return purify.sanitize(html, {
-    ALLOWED_TAGS: ["a", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul"],
-    ALLOWED_ATTR: ["href", "title", "start"],
+  return sanitizeMarkdownToHtml(html, {
+    ALLOWED_TAGS: ["a", "blockquote", "br", "code", "del", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "input", "li", "ol", "p", "pre", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul"],
+    ALLOWED_ATTR: ["href", "title", "start", "type", "disabled", "checked"],
+    ADD_URI_SAFE_ATTR: ["type"],
     ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:)/i,
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,

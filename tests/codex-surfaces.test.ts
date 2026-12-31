@@ -130,6 +130,28 @@ describe("Codex review surfaces", () => {
     expect(diff).toContain("deleted file mode 100644\n--- a/src/removed.ts\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-legacy();");
   });
 
+  test("parses headerless update diffs and bare @@ hunk markers", () => {
+    const headerless = unifiedDiffFromFileChanges([
+      { path: "src/nohdr.ts", kind: { type: "update" }, diff: "-before\n+after\n keep" },
+      { path: "src/bare.ts", kind: { type: "update" }, diff: "@@\n-old\n+new" },
+    ]);
+    const review = parseUnifiedDiff(headerless);
+    expect(review.fileCount).toBe(2);
+    expect(review.linesAdded).toBe(2);
+    expect(review.linesDeleted).toBe(2);
+    expect(review.files[0].hunks[0].header).toBe("@@");
+    expect(review.files[0].hunks[0].lines.map(l => [l.type, l.text])).toEqual([
+      ["delete", "before"],
+      ["add", "after"],
+      ["context", "keep"],
+    ]);
+    expect(review.files[1].hunks[0].header).toBe("@@");
+    const direct = parseUnifiedDiff("--- a/x.ts\n+++ b/x.ts\n-one\n+two\n");
+    expect(direct.fileCount).toBe(1);
+    expect(direct.linesAdded).toBe(1);
+    expect(direct.linesDeleted).toBe(1);
+  });
+
   test("splits display paths relative to cwd", () => {
     expect(splitDisplayPath("D:\\SampleRepo\\tools\\sample-tool\\sample-tool.mjs", "D:\\SampleRepo"))
       .toEqual({ full: "tools/sample-tool/sample-tool.mjs", dir: "tools/sample-tool/", name: "sample-tool.mjs" });
