@@ -14,10 +14,10 @@ import { unifiedDiffFromFileChanges } from "./public/codex-surfaces.js";
 import { rpcErrorPayload } from "./public/bridge-errors.js";
 import { createTerminalSession, normalizeTerminalResize, resolveTerminalCwd } from "./terminal-service.js";
 import { readWorkspaceContextAsync } from "./workspace-context.js";
-import { searchWorkspaceFiles } from "./file-search.js";
+import { isSafeSearchRelativePath, resolveSafeSearchWorkspace, searchWorkspaceFiles } from "./file-search.js";
 import { resolveLocalFile } from "./file-service.js";
 import { expandImagePath, resolveLocalImage } from "./image-service.js";
-import { isSafeUploadFilename, isWindowsUnsafePath, realPath } from "./security-paths.js";
+import { isSafeUploadFilename, isSensitiveBasename, isSensitivePath, isWindowsUnsafePath, realPath, resolveAllowTempRoots } from "./security-paths.js";
 import { createSidebarProjects } from "./sidebar-projects.js";
 import { LiveSessionStore } from "./live-session-service.js";
 import {
@@ -240,6 +240,8 @@ const accountLoader = createAccountIdentityLoader(async (refresh) => {
   return resolveAccountIdentity(account);
 });
 
+const canonicalTempAllowRoots = resolveAllowTempRoots(tempAllowRoots);
+let codexHomeDir = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : resolve(homeDir, ".codex");
 function handleCodexExit(child: ChildProcessWithoutNullStreams, code: number | null, signal: NodeJS.Signals | null) {
   if (codex !== child) return;
   codex = null;
@@ -250,6 +252,8 @@ function handleCodexExit(child: ChildProcessWithoutNullStreams, code: number | n
   threadCwds.clear();
   liveTurnFileChanges.clear();
   activeServerRequests.clear();
+  allowedSkillPathsLocal.clear();
+  allowedSkillPathsProxied.clear();
   broadcast({ type: "bridge/status", status: "disconnected", code, signal });
   for (const item of pending.values()) item.reject(new Error("Codex app-server exited"));
   pending.clear();
@@ -351,14 +355,14 @@ function sendRaw(message: any) {
   codex.stdin.write(JSON.stringify(message) + "\n");
 }
 
-function request(method: string, params: any = {}) {
+function request(method: string, params: any = {}, timeoutMs = 30000) {
   const id = seq++;
   sendRaw({ id, method, params });
   return new Promise<any>((resolvePromise, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error(`Codex request timed out: ${method}`));
-    }, 30000);
+    }, Math.max(100, timeoutMs));
     pending.set(id, {
       resolve: (value) => { clearTimeout(timer); resolvePromise(value); },
       reject: (error) => { clearTimeout(timer); reject(error); },
@@ -372,7 +376,10 @@ async function initialize() {
     capabilities: { experimentalApi: true },
   });
   sendRaw({ method: "initialized", params: {} });
-  if (typeof result?.codexHome === "string") codexSessionsRoot = resolve(result.codexHome, "sessions");
+  if (typeof result?.codexHome === "string") {
+    codexHomeDir = resolve(result.codexHome);
+    codexSessionsRoot = resolve(codexHomeDir, "sessions");
+  }
   sidebarProjects.invalidate();
   await refreshDefaultModelConfig();
   connected = true;
@@ -819,6 +826,144 @@ function broadcast(data: any) {
   }
 }
 
+const allowedSkillPathsLocal = new Set<string>();
+const allowedSkillPathsProxied = new Set<string>();
+const MAX_ALLOWED_SKILL_PATHS = 500;
+const ALLOWED_MENTION_SCHEMES = /^(?:app|plugin):\/\/[A-Za-z0-9._~:/@%+=-]+$/;
+
+function skillRootPrefixes() {
+  const raw = [
+    resolve(codexHomeDir, "skills"),
+    resolve(codexHomeDir, "plugins", "cache"),
+    resolve(homeDir, ".codex", "skills"),
+    resolve(homeDir, ".codex", "plugins", "cache"),
+    resolve(homeDir, ".agents", "skills"),
+  ];
+  const out: string[] = [];
+  for (const p of raw) {
+    let canon = p;
+    try { canon = realPath(p); } catch {}
+    const key = process.platform === "win32" ? canon.toLowerCase() : canon;
+    if (!out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+function isInsideRootKey(candidate: string, root: string): boolean {
+  const a = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const b = process.platform === "win32" ? root.toLowerCase() : root;
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep);
+}
+
+function normalizeSkillPathKey(p: string, baseCwd = defaultCwd): string {
+  const resolved = isAbsolute(p) ? resolve(p) : resolve(baseCwd, p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function verifyRegularSkillFile(rawPath: string, baseCwd: string, { requireCachedIn, allowUnregistered = false }: { requireCachedIn?: Set<string>; allowUnregistered?: boolean } = {}): string | null {
+  if (!rawPath || rawPath.length > 1024 || /[\u0000-\u001f\u007f]/.test(rawPath) || isWindowsUnsafePath(rawPath)) return null;
+  const resolved = isAbsolute(rawPath) ? resolve(rawPath) : resolve(baseCwd, rawPath);
+  if (isSensitiveBasename(basename(resolved))) return null;
+  let meta;
+  try { meta = lstatSync(resolved); } catch { return null; }
+  if (meta.isSymbolicLink() || !meta.isFile()) return null;
+  let canon: string;
+  try { canon = realPath(resolved); } catch { return null; }
+  if (basename(canon).toLowerCase() !== "skill.md") return null;
+  let canonMeta;
+  try { canonMeta = statSync(canon); } catch { return null; }
+  if (!canonMeta.isFile()) return null;
+  const key = process.platform === "win32" ? canon.toLowerCase() : canon;
+  const prefixes = skillRootPrefixes();
+  const relFromSkillRoot = prefixes.find(prefix => key !== prefix && key.startsWith(prefix.endsWith(sep) ? prefix : prefix + sep));
+  if (relFromSkillRoot) {
+    const suffix = canon.slice(relFromSkillRoot.length).replace(/^[\\/]+/, "");
+    const segs = suffix.split(/[\\/]+/).filter(Boolean);
+    const forbiddenInner = new Set([".ssh", ".aws", ".gnupg", ".kube", ".azure", ".gcp"]);
+    if (segs.some(s => forbiddenInner.has(s.toLowerCase()) || isSensitiveBasename(s))) return null;
+    if (requireCachedIn && !requireCachedIn.has(key)) return null;
+    return canon;
+  }
+  if (isSensitivePath(canon, { canonicalAllowTempRoots: canonicalTempAllowRoots })) return null;
+  if (allowUnregistered) {
+    let canonBase = resolve(baseCwd);
+    try { canonBase = realPath(canonBase); } catch {}
+    if (!isInsideRootKey(canon, canonBase)) return null;
+    return canon;
+  }
+  if (requireCachedIn && !requireCachedIn.has(key)) return null;
+  if (!requireCachedIn && !allowedSkillPathsLocal.has(key)) return null;
+  return canon;
+}
+
+function recordAllowedSkillPath(p: unknown, { isProxied = false, baseCwd = defaultCwd } = {}) {
+  if (typeof p !== "string" || !p.trim()) return;
+  const canon = verifyRegularSkillFile(p.trim(), baseCwd, { allowUnregistered: true });
+  if (!canon) return;
+  const store = isProxied ? allowedSkillPathsProxied : allowedSkillPathsLocal;
+  const key = normalizeSkillPathKey(canon, baseCwd);
+  store.delete(key);
+  if (store.size >= MAX_ALLOWED_SKILL_PATHS) {
+    const first = store.values().next().value;
+    if (first) store.delete(first);
+  }
+  store.add(key);
+}
+
+function sanitizeTurnInputPartSecurity(part: any, reqCwd: string, isProxied: boolean): any {
+  if (!part || typeof part !== "object") return part;
+  if (part.type === "skill") {
+    const rawName = typeof part.name === "string" ? part.name.trim() : "";
+    const rawPath = typeof part.path === "string" ? part.path.trim() : "";
+    if (!rawName || rawName.length > 200 || /[\u0000-\u001f\u007f]/.test(rawName)) throw new Error("Invalid skill name");
+    const store = isProxied ? allowedSkillPathsProxied : undefined;
+    const verified = verifyRegularSkillFile(rawPath, reqCwd, store ? { requireCachedIn: store } : {});
+    if (!verified) throw new Error("Skill path is not allowed");
+    return { type: "skill", name: rawName, path: verified };
+  }
+  if (part.type === "mention") {
+    const rawName = typeof part.name === "string" ? part.name.trim() : "";
+    const rawPath = typeof part.path === "string" ? part.path.trim() : "";
+    if (!rawName || rawName.length > 200 || /[\u0000-\u001f\u007f]/.test(rawName)) throw new Error("Invalid mention name");
+    if (!rawPath || rawPath.length > 1024 || /[\u0000-\u001f\u007f]/.test(rawPath)) throw new Error("Invalid mention path");
+    if (ALLOWED_MENTION_SCHEMES.test(rawPath)) return { type: "mention", name: rawName, path: rawPath };
+    let candidate = rawPath;
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        const u = new URL(candidate);
+        if (u.host && u.host !== "localhost") throw new Error("Invalid mention path");
+        candidate = decodeURIComponent(u.pathname);
+        if (process.platform === "win32" && /^\/[A-Za-z]:/.test(candidate)) candidate = candidate.slice(1);
+      } catch {
+        throw new Error("Invalid mention path");
+      }
+    }
+    if (isWindowsUnsafePath(candidate)) throw new Error("Mention path is not allowed");
+    const resolved = isAbsolute(candidate) ? resolve(candidate) : resolve(reqCwd, candidate);
+    let meta;
+    try { meta = lstatSync(resolved); } catch { throw new Error("Mention path is not allowed"); }
+    if (meta.isSymbolicLink()) throw new Error("Mention path is not allowed");
+    let canon: string;
+    try { canon = realPath(resolved); } catch { throw new Error("Mention path is not allowed"); }
+    const allowedBoundaries = (isProxied ? proxiedWorkspaceRoots : workspaceRoots).map(r => {
+      try { return realPath(r); } catch { return resolve(r); }
+    });
+    if (!allowedBoundaries.some(b => isInsideRootKey(canon, b))) throw new Error("Mention path is not allowed");
+    if (isSensitivePath(canon, { canonicalAllowTempRoots: canonicalTempAllowRoots })) throw new Error("Mention path is not allowed");
+    return { type: "mention", name: rawName, path: canon };
+  }
+  if (!isProxied || !/image/i.test(String(part.type || ""))) return part;
+  const candidate = typeof part.path === "string" ? part.path : (typeof part.url === "string" && !/^(?:https?:|data:|blob:)/i.test(part.url) ? part.url : "");
+  if (!candidate) return part;
+  const verified = resolveLocalImage(candidate, {
+    cwd: reqCwd,
+    home: homeDir,
+    allowedRoots: proxiedImageRoots,
+    allowTempRoots: tempAllowRoots,
+  });
+  return typeof part.path === "string" ? { ...part, path: verified.path } : part;
+}
+
 const PROXIED_CWD_RPC_METHODS = new Set(["thread/start", "thread/fork", "thread/resume", "turn/start", "turn/steer"]);
 
 function validateProxiedRpcParams(method: string, params: any) {
@@ -827,22 +972,82 @@ function validateProxiedRpcParams(method: string, params: any) {
     // Allow defaultCwd + configured browse/allowed roots (includes CODEX_WEBUI_ALLOWED_ROOTS) while rejecting outside/sensitive paths.
     params.cwd = resolveBrowsePath(params.cwd, workspaceRoots, homeDir, { allowTempRoots: tempAllowRoots });
   }
-  // Prevent proxied clients from self-authorizing arbitrary host images via turn/start or turn/steer localImage inputs.
+  // Prevent proxied clients from self-authorizing arbitrary host images/skills/mentions via turn/start or turn/steer inputs.
   if ((method === "turn/start" || method === "turn/steer") && Array.isArray(params.input)) {
     const reqCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : defaultCwd;
-    for (const part of params.input) {
-      if (!part || typeof part !== "object" || !/image/i.test(String(part.type || ""))) continue;
-      const candidate = typeof part.path === "string" ? part.path : (typeof part.url === "string" && !/^(?:https?:|data:|blob:)/i.test(part.url) ? part.url : "");
-      if (!candidate) continue;
-      const verified = resolveLocalImage(candidate, {
-        cwd: reqCwd,
-        home: homeDir,
-        allowedRoots: proxiedImageRoots,
-        allowTempRoots: tempAllowRoots,
-      });
-      if (typeof part.path === "string") part.path = verified.path;
-    }
+    params.input = params.input.map((part: any) => sanitizeTurnInputPartSecurity(part, reqCwd, true));
   }
+}
+
+function projectSkillsListResult(result: any, { isProxied = false, clearFirst = false } = {}) {
+  if (clearFirst) (isProxied ? allowedSkillPathsProxied : allowedSkillPathsLocal).clear();
+  const entries = Array.isArray(result?.data) ? result.data : [];
+  return {
+    data: entries.map((entry: any) => {
+      const entryCwd = typeof entry?.cwd === "string" ? entry.cwd : defaultCwd;
+      return {
+        cwd: entryCwd,
+        skills: (Array.isArray(entry?.skills) ? entry.skills : [])
+          .filter((s: any) => s && typeof s.name === "string" && typeof s.path === "string")
+          .map((s: any) => {
+            const enabled = s?.enabled !== false;
+            if (enabled) recordAllowedSkillPath(s.path, { isProxied, baseCwd: entryCwd });
+            return {
+              name: s.name,
+              displayName: typeof s?.interface?.displayName === "string" && s.interface.displayName.trim() ? s.interface.displayName.trim() : null,
+              description: typeof s?.interface?.shortDescription === "string" && s.interface.shortDescription.trim()
+                ? s.interface.shortDescription.trim()
+                : (typeof s?.shortDescription === "string" && s.shortDescription.trim() ? s.shortDescription.trim() : (typeof s?.description === "string" ? s.description.slice(0, 300) : "")),
+              scope: typeof s?.scope === "string" ? s.scope : "user",
+              enabled,
+              pluginId: typeof s?.pluginId === "string" ? s.pluginId : null,
+              path: s.path,
+              defaultPrompt: typeof s?.interface?.defaultPrompt === "string" ? s.interface.defaultPrompt.slice(0, 512) : null,
+            };
+          }),
+        errors: Array.isArray(entry?.errors) ? entry.errors.slice(0, 20).map((e: any) => ({
+          path: typeof e?.path === "string" ? basename(e.path) : "",
+          message: typeof e?.message === "string" ? e.message.slice(0, 200) : "",
+        })) : [],
+      };
+    }),
+  };
+}
+
+function projectPluginInstalledResult(result: any) {
+  const marketplaces = Array.isArray(result?.marketplaces) ? result.marketplaces : [];
+  return {
+    marketplaces: marketplaces.map((m: any) => ({
+      name: typeof m?.name === "string" ? m.name : "plugins",
+      displayName: typeof m?.interface?.displayName === "string" ? m.interface.displayName : null,
+      plugins: (Array.isArray(m?.plugins) ? m.plugins : [])
+        .filter((p: any) => p && typeof p.id === "string" && typeof p.name === "string")
+        .map((p: any) => ({
+          id: p.id,
+          name: p.name,
+          displayName: typeof p?.interface?.displayName === "string" && p.interface.displayName.trim() ? p.interface.displayName.trim() : p.name,
+          shortDescription: typeof p?.interface?.shortDescription === "string" ? p.interface.shortDescription.slice(0, 300) : "",
+          category: typeof p?.interface?.category === "string" ? p.interface.category : null,
+          installed: typeof p.installed === "boolean" ? p.installed : true,
+          enabled: p.enabled !== false,
+          version: typeof p.localVersion === "string" ? p.localVersion : (typeof p.version === "string" ? p.version : null),
+        })),
+    })),
+  };
+}
+
+function projectAppInstalledResult(result: any) {
+  const apps = Array.isArray(result?.apps) ? result.apps : [];
+  return {
+    apps: apps
+      .filter((a: any) => a && typeof a.id === "string")
+      .map((a: any) => ({
+        id: a.id,
+        name: typeof a.runtimeName === "string" && a.runtimeName.trim() ? a.runtimeName.trim() : a.id,
+        enabled: a.enabled !== false,
+        callable: Boolean(a.callable),
+      })),
+  };
 }
 
 function sanitizeMcpErrorText(raw: unknown): string | null {
@@ -915,6 +1120,80 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
           ...(typeof params.threadId === "string" && params.threadId.trim() ? { threadId: params.threadId.trim() } : {}),
           ...(typeof params.cursor === "string" && params.cursor ? { cursor: params.cursor } : {}),
         };
+      } else if (message.method === "skills/list") {
+        const rawCwds = Array.isArray(params.cwds) ? params.cwds.filter((c: any) => typeof c === "string" && c.trim() && c.length <= 1024).slice(0, 5) : [];
+        const allowedRoots = isProxied ? proxiedWorkspaceRoots : workspaceRoots;
+        const cwds = rawCwds.map((c: string) => {
+          if (isWindowsUnsafePath(c) || /[\u0000-\u001f\u007f]/.test(c)) throw new Error("Invalid workspace path");
+          return isProxied ? resolveBrowsePath(c, allowedRoots, homeDir, { allowTempRoots: tempAllowRoots }) : c.trim();
+        });
+        params = {
+          ...(cwds.length ? { cwds } : {}),
+          ...(params.forceReload === true ? { forceReload: true } : {}),
+        };
+      } else if (message.method === "plugin/installed") {
+        const rawCwds = Array.isArray(params.cwds) ? params.cwds.filter((c: any) => typeof c === "string" && c.trim() && c.length <= 1024).slice(0, 5) : [];
+        const allowedRoots = isProxied ? proxiedWorkspaceRoots : workspaceRoots;
+        const cwds = rawCwds.map((c: string) => {
+          if (isWindowsUnsafePath(c) || /[\u0000-\u001f\u007f]/.test(c)) throw new Error("Invalid workspace path");
+          return isProxied ? resolveBrowsePath(c, allowedRoots, homeDir, { allowTempRoots: tempAllowRoots }) : c.trim();
+        });
+        params = cwds.length ? { cwds } : {};
+      } else if (message.method === "app/installed") {
+        const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+        params = {
+          ...(cleanId && cleanId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(cleanId) ? { threadId: cleanId } : {}),
+          ...(params.forceRefresh === true ? { forceRefresh: true } : {}),
+        };
+      } else if (message.method === "review/start") {
+        const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+        if (!cleanId || cleanId.length > 256 || /[\u0000-\u001f\u007f]/.test(cleanId)) throw new Error("Invalid thread id");
+        if (params.delivery !== undefined && params.delivery !== null && params.delivery !== "inline") throw new Error("Invalid review delivery");
+        if (params.target !== undefined && (!params.target || typeof params.target !== "object" || Array.isArray(params.target))) throw new Error("Invalid review target");
+        const rawTarget = params.target ?? { type: "uncommittedChanges" };
+        let target: any;
+        if (rawTarget.type === "uncommittedChanges") target = { type: "uncommittedChanges" };
+        else if (rawTarget.type === "baseBranch" && typeof rawTarget.branch === "string") {
+          const branch = rawTarget.branch.trim();
+          if (!branch || branch.length > 200 || branch.startsWith("-") || branch.includes("..") || branch.endsWith(".lock") || branch.endsWith("/") || /[\u0000-\u001f\u007f\s~^:?*\[\\]/.test(branch)) {
+            throw new Error("Invalid review branch");
+          }
+          target = { type: "baseBranch", branch };
+        } else if (rawTarget.type === "commit" && typeof rawTarget.sha === "string" && /^[0-9a-f]{4,64}$/i.test(rawTarget.sha.trim())) {
+          const title = typeof rawTarget.title === "string" ? Array.from(rawTarget.title.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()).slice(0, 200).join("") : "";
+          target = { type: "commit", sha: rawTarget.sha.trim(), ...(title ? { title } : {}) };
+        } else if (rawTarget.type === "custom" && typeof rawTarget.instructions === "string") {
+          const instructions = Array.from(rawTarget.instructions.replace(/\0/g, "").trim()).slice(0, 4000).join("");
+          if (!instructions) throw new Error("Invalid review instructions");
+          target = { type: "custom", instructions };
+        } else {
+          throw new Error("Invalid review target");
+        }
+        params = { threadId: cleanId, delivery: "inline", target };
+      } else if (message.method === "thread/goal/get" || message.method === "thread/goal/clear") {
+        const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+        if (!cleanId || cleanId.length > 256 || /[\u0000-\u001f\u007f]/.test(cleanId)) throw new Error("Invalid thread id");
+        params = { threadId: cleanId };
+      } else if (message.method === "thread/goal/set") {
+        const cleanId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+        if (!cleanId || cleanId.length > 256 || /[\u0000-\u001f\u007f]/.test(cleanId)) throw new Error("Invalid thread id");
+        const allowedStatuses = new Set(["active", "paused", "blocked", "complete"]);
+        if (typeof params.objective !== "string") throw new Error("Invalid goal objective");
+        const objective = Array.from(params.objective.replace(/\0/g, "").trim()).slice(0, 4000).join("");
+        if (!objective) throw new Error("Invalid goal objective");
+        const next: any = { threadId: cleanId, origin: "user", objective };
+        if (params.status !== undefined && params.status !== null) {
+          if (typeof params.status !== "string" || !allowedStatuses.has(params.status)) throw new Error("Invalid goal status");
+          next.status = params.status;
+        }
+        if (params.tokenBudget !== undefined && params.tokenBudget !== null) {
+          if (!Number.isSafeInteger(params.tokenBudget) || params.tokenBudget <= 0 || params.tokenBudget > 100_000_000) throw new Error("Invalid token budget");
+          next.tokenBudget = params.tokenBudget;
+        }
+        params = next;
+      } else if ((message.method === "turn/start" || message.method === "turn/steer") && Array.isArray(params.input) && !isProxied) {
+        const reqCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : defaultCwd;
+        params.input = params.input.map((part: any) => (part?.type === "skill" || part?.type === "mention") ? sanitizeTurnInputPartSecurity(part, reqCwd, false) : part);
       }
       if (isProxied) validateProxiedRpcParams(message.method, params);
       const result = message.method === "host/thread/live"
@@ -935,6 +1214,15 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
         recordAllowedImagesFromRpc(result);
         if (message.method === "mcpServerStatus/list") {
           return { type: "rpc/result", id, result: projectMcpServerStatusResult(result) };
+        }
+        if (message.method === "skills/list") {
+          return { type: "rpc/result", id, result: projectSkillsListResult(result, { isProxied, clearFirst: params.forceReload === true }) };
+        }
+        if (message.method === "plugin/installed") {
+          return { type: "rpc/result", id, result: projectPluginInstalledResult(result) };
+        }
+        if (message.method === "app/installed") {
+          return { type: "rpc/result", id, result: projectAppInstalledResult(result) };
         }
       }
       return { type: "rpc/result", id, result };
@@ -1546,11 +1834,47 @@ const server = createServer(async (req, res) => {
     try {
       const cwd = url.searchParams.get("cwd") || defaultCwd;
       const query = (url.searchParams.get("query") || "").slice(0, 256);
+      const includeEmpty = url.searchParams.get("includeEmpty") === "1";
       const allowedWsRoots = isProxiedRequest(req) ? proxiedWorkspaceRoots : workspaceRoots;
-      const items = await searchWorkspaceFiles(cwd, query, { allowedRoots: allowedWsRoots, allowTempRoots: tempAllowRoots, limit: 30 });
-      sendJson(res, 200, { cwd, query, items });
+      const limit = 30;
+      const { workspace, canonicalAllowTempRoots } = resolveSafeSearchWorkspace(cwd, { allowedRoots: allowedWsRoots, allowTempRoots: tempAllowRoots });
+      const items = await searchWorkspaceFiles(workspace, query, { allowedRoots: allowedWsRoots, allowTempRoots: tempAllowRoots, limit, includeEmpty });
+      const trimmed = query.trim();
+      if (trimmed && items.length < limit && connected && !res.writableEnded && !res.destroyed) {
+        try {
+          const cancelToken = `fz-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const fz: any = await request("fuzzyFileSearch", { query: trimmed, roots: [workspace], cancellationToken: cancelToken }, 2500).catch(() => null);
+          const caseInsensitive = process.platform === "win32";
+          const seen = new Set(items.map((item: any) => caseInsensitive ? item.path.toLowerCase() : item.path));
+          for (const entry of Array.isArray(fz?.files) ? fz.files : []) {
+            if (items.length >= limit) break;
+            if (typeof entry?.root === "string" && entry.root.trim()) {
+              let entryRoot: string;
+              try { entryRoot = realPath(entry.root); } catch { continue; }
+              if (!isInsideRootKey(entryRoot, workspace) || !isInsideRootKey(workspace, entryRoot)) continue;
+            }
+            const rawRel = typeof entry?.path === "string" ? entry.path : "";
+            const isDir = entry?.match_type === "directory";
+            if (!isSafeSearchRelativePath(rawRel, { isDirectory: isDir })) continue;
+            const rel = rawRel.replace(/\\/g, "/");
+            const full = resolve(workspace, rel);
+            if (!isInsideRootKey(full, workspace)) continue;
+            let meta;
+            try { meta = lstatSync(full); } catch { continue; }
+            if (meta.isSymbolicLink()) continue;
+            let canon: string;
+            try { canon = realPath(full); } catch { continue; }
+            if (!isInsideRootKey(canon, workspace) || isSensitivePath(canon, { canonicalAllowTempRoots })) continue;
+            const key = caseInsensitive ? rel.toLowerCase() : rel;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({ path: rel, kind: isDir ? "folder" : "file" });
+          }
+        } catch { /* Fallback to filesystem scan results. */ }
+      }
+      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, { cwd, query, items });
     } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+      if (!res.writableEnded && !res.destroyed) sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
     }
     return;
   }

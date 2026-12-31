@@ -1,4 +1,4 @@
-import { DEFAULT_PROJECT_THREAD_LIMIT, DEFAULT_TURN_PAGE_SIZE, MAX_THREAD_LIST_PAGES, PROJECT_THREAD_NO_COLLAPSE_LIMIT, PROJECT_THREAD_PAGE_STEP, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, filterAppModels, filterModelsByQuery, getComposerAutocomplete, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState } from './ui-core.js';
+import { DEFAULT_PROJECT_THREAD_LIMIT, DEFAULT_TURN_PAGE_SIZE, MAX_THREAD_LIST_PAGES, PROJECT_THREAD_NO_COLLAPSE_LIMIT, PROJECT_THREAD_PAGE_STEP, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, filterAppModels, filterModelsByQuery, findDirectSlashCommand, getComposerAutocomplete, hasMentionTokenInText, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState } from './ui-core.js';
 import { agentMessageText, hasKatexEngine, hasMathSyntax, highlightCodeLines, itemImageReferences, localDownloadUrl, localImageUrl, parseCodexThreadLink, renderAssistantMarkdown, renderFileMarkdown, renderItemImages, setKatexEngine, splitStableMarkdownPrefix, splitUserMessageLinks } from './rendering-core.js';
 import { codexIcon, codexIconNodes, hydrateCodexIcons } from './codex-icons.js';
 import { codexInterfaceMark } from './codex-brand.js';
@@ -185,8 +185,29 @@ const workspaceContextRequestGate=createLatestRequestGate();
 const permissionProfileRequestGate=createLatestRequestGate();
 const threadNavigationRequestGate=createLatestRequestGate();
 const modelReloadRequestGate=createLatestRequestGate();
-const autocompleteState={match:null,items:[],selected:0,requestId:0,message:''};
+const autocompleteState={match:null,items:[],selected:0,selectedId:'',requestId:0,message:''};
 let mentionSearchTimer=null,mentionSearchController=null;
+const CATALOG_CACHE_TTL_MS=60_000;
+const skillsCatalogGate=createLatestRequestGate();
+const pluginsCatalogGate=createLatestRequestGate();
+const skillsCatalog={cwd:'',fetchedAt:0,items:[],promise:null,error:''};
+const pluginsCatalog={cwd:'',appsThreadId:'',fetchedAt:0,items:[],apps:[],promise:null,error:''};
+function invalidateCapabilityCatalogs({clearItems=true}={}){
+  skillsCatalogGate.next();
+  pluginsCatalogGate.next();
+  skillsCatalog.fetchedAt=0;
+  skillsCatalog.promise=null;
+  pluginsCatalog.fetchedAt=0;
+  pluginsCatalog.appsThreadId='';
+  pluginsCatalog.promise=null;
+  if(clearItems){
+    skillsCatalog.items=[];
+    skillsCatalog.error='';
+    pluginsCatalog.items=[];
+    pluginsCatalog.apps=[];
+    pluginsCatalog.error='';
+  }
+}
 const pendingThreadApprovals=new Set();
 const ACTIVE_THREAD_STORAGE_KEY='codex-webui-active-thread';
 const PINNED_THREADS_STORAGE_KEY='codex-webui-pinned-threads';
@@ -378,6 +399,7 @@ function restoreComposerDraft(threadId=state.active?.id){
     if(typeof saved?.text==='string'&&saved.text.length)input.value=saved.text;
     state.composerMentions=Array.isArray(saved?.mentions)?saved.mentions:[];
     state.composerAttachments=Array.isArray(saved?.attachments)?saved.attachments.filter(a=>a&&typeof a.path==='string'&&typeof a.name==='string'):[];
+    pruneRemovedMentions();
     renderContextTray();
     resizePrompt();
   }catch{}
@@ -558,7 +580,7 @@ function handle(message){
         if(state.active){void subscribeToLoadedThread(state.active);scheduleActiveThreadSync(0)}
         requestTaskNotifyPermission();
       }
-    }else{state.connected=false;setStatus('connecting','Connecting to Codex');syncTurnWorkingIndicator()}
+    }else{state.connected=false;invalidateCapabilityCatalogs();setStatus('connecting','Connecting to Codex');syncTurnWorkingIndicator()}
     return;
   }
   if(message.type==='rpc/result'||message.type==='rpc/error'){
@@ -726,7 +748,20 @@ const settingsPages={
 };
 function normalizeSettingsPage(page='general-settings'){const candidate=settingsPageAliases[page]||page;return settingsPages[candidate]?candidate:'general-settings'}
 function settingsRoutePage(pathname=location.pathname){const stripped=WEBUI_BASE&&pathname.startsWith(WEBUI_BASE+'/')?pathname.slice(WEBUI_BASE.length):pathname;const match=stripped.match(/^\/settings(?:\/([^/]+))?\/?$/);return match?normalizeSettingsPage(match[1]||'general-settings'):null}
-function renderSettingsPlaceholder(page){const definition=settingsPages[page],title=$('#settingsPlaceholderTitle'),description=$('#settingsPlaceholderDescription'),rows=$('#settingsPlaceholderRows');title.textContent=t(definition.title);description.hidden=true;description.textContent='';rows.replaceChildren();for(const [label,value,raw] of settingsPlaceholderRows(page)){const row=document.createElement('div');row.className='settings-row settings-readonly-row';const copy=document.createElement('span'),strong=document.createElement('strong'),status=document.createElement('span');strong.textContent=t(label);copy.append(strong);status.textContent=raw?String(value):t(value);row.append(copy,status);rows.append(row)}}
+function renderSettingsPlaceholder(page){
+  const definition=settingsPages[page],title=$('#settingsPlaceholderTitle'),description=$('#settingsPlaceholderDescription'),rows=$('#settingsPlaceholderRows');
+  title.textContent=t(definition.title);description.hidden=true;description.textContent='';rows.replaceChildren();
+  for(const [label,value,raw,labelRaw] of settingsPlaceholderRows(page)){
+    const row=document.createElement('div');row.className='settings-row settings-readonly-row';
+    const copy=document.createElement('span'),strong=document.createElement('strong'),status=document.createElement('span');
+    if(labelRaw)strong.setAttribute('data-i18n-ignore','');
+    strong.textContent=labelRaw?String(label):t(label);
+    copy.append(strong);
+    if(raw)status.setAttribute('data-i18n-ignore','');
+    status.textContent=raw?String(value):t(value);
+    row.append(copy,status);rows.append(row);
+  }
+}
 const THEME_STORAGE_KEY='codex-webui-theme';
 function getThemePreference(){const saved=lsGet(THEME_STORAGE_KEY,'system');return saved==='light'||saved==='dark'?saved:'system'}
 function isEffectiveDarkTheme(){const pref=getThemePreference();if(pref==='dark')return true;if(pref==='light')return false;return matchMedia('(prefers-color-scheme:dark)').matches}
@@ -750,8 +785,44 @@ function applyThemePreference(pref,{persist=false}={}){
   for(const ts of Object.values(terminalStates))if(ts.term)ts.term.options.theme=nextTerminalTheme;
   if($('#settingsDialog')?.open&&$('#settingsContent')?.dataset.page==='appearance')renderSettingsPlaceholder('appearance');
 }
-function settingsPlaceholderRows(page){if(page==='appearance'){const pref=getThemePreference();const themeLabel=pref==='light'?'Light':pref==='dark'?'Dark':'System default';return[['Theme',themeLabel,false],['Language',i18n.preference==='zh-CN'?'简体中文':i18n.preference==='en'?'English':t('System default'),true],['Interface scale','Default',false]]}if(page==='agent')return[['Model',modelDisplay(selectedModel()),true],['Reasoning effort',state.modelHasEffortOptions?reasoningLabel(state.selectedEffort||$('#effortSelect').value):t('Fixed reasoning effort'),true],['Approval',selectedPermission().kind==='profile'?selectedPermission().label:t(selectedPermission().label),true],['Web search','Automatic',false]];return settingsPages[page]?.rows||[]}
-function setSettingsPage(page='general-settings',{updateRoute=true}={}){const previous=$('#settingsContent').dataset.page;const selected=normalizeSettingsPage(page),contentPage=['general-settings','profile','keyboard-shortcuts'].includes(selected)?selected:'placeholder';for(const button of document.querySelectorAll('[data-settings-page]'))button.classList.toggle('active',button.dataset.settingsPage===selected);for(const content of document.querySelectorAll('[data-settings-content]'))content.hidden=content.dataset.settingsContent!==contentPage;if(contentPage==='placeholder')renderSettingsPlaceholder(selected);$('#settingsPageTitle').textContent=t(settingsPages[selected].title);$('#settingsContent').dataset.page=selected;if(previous!==selected)revealScene(document.querySelector(`[data-settings-content="${contentPage}"]`),'forward');$('#settingsContent')?.scrollTo({top:0});if(updateRoute&&settingsRoutePage())history.replaceState({...history.state,codexWebuiSettings:true},'',withBase(`/settings/${selected}`))}
+function settingsPlaceholderRows(page){
+  if(page==='appearance'){const pref=getThemePreference();const themeLabel=pref==='light'?'Light':pref==='dark'?'Dark':'System default';return[['Theme',themeLabel,false],['Language',i18n.preference==='zh-CN'?'简体中文':i18n.preference==='en'?'English':t('System default'),true],['Interface scale','Default',false]]}
+  if(page==='agent')return[['Model',modelDisplay(selectedModel()),true],['Reasoning effort',state.modelHasEffortOptions?reasoningLabel(state.selectedEffort||$('#effortSelect').value):t('Fixed reasoning effort'),true],['Approval',selectedPermission().kind==='profile'?selectedPermission().label:t(selectedPermission().label),true],['Web search','Automatic',false]];
+  if(page==='skills-settings'){
+    const cwdKey=normalizePathKey(currentComposerCwd());
+    if(skillsCatalog.cwd!==cwdKey||!skillsCatalog.items.length){
+      const msg=skillsCatalog.promise?'Loading skills…':(skillsCatalog.error?skillsCatalog.error:(skillsCatalog.fetchedAt?'None':'Not loaded yet'));
+      return[['Installed skills',msg,Boolean(skillsCatalog.error&&!skillsCatalog.promise)]];
+    }
+    return skillsCatalog.items.slice(0,40).map(s=>[s.displayName||s.name,s.enabled?skillScopeLabel(s.scope,s.pluginId):'Disabled',false,true]);
+  }
+  if(page==='plugins-settings'){
+    const cwdKey=normalizePathKey(currentComposerCwd());
+    const rows=[];
+    if(pluginsCatalog.cwd===cwdKey){
+      for(const p of pluginsCatalog.items)rows.push([p.displayName||p.name,p.enabled?(p.version?`v${p.version}`:'Enabled'):'Disabled',Boolean(p.enabled&&p.version),true]);
+      for(const a of pluginsCatalog.apps)rows.push([a.name,a.callable?'Connected':(a.enabled?'Enabled':'Disabled'),false,true]);
+    }
+    if(!rows.length){
+      const msg=pluginsCatalog.promise?'Loading plugins…':(pluginsCatalog.error?pluginsCatalog.error:(pluginsCatalog.fetchedAt?'None':'Not loaded yet'));
+      return[['Installed plugins',msg,Boolean(pluginsCatalog.error&&!pluginsCatalog.promise)]];
+    }
+    return rows.slice(0,40);
+  }
+  return settingsPages[page]?.rows||[];
+}
+function setSettingsPage(page='general-settings',{updateRoute=true}={}){
+  const previous=$('#settingsContent').dataset.page;
+  const selected=normalizeSettingsPage(page),contentPage=['general-settings','profile','keyboard-shortcuts'].includes(selected)?selected:'placeholder';
+  for(const button of document.querySelectorAll('[data-settings-page]'))button.classList.toggle('active',button.dataset.settingsPage===selected);
+  for(const content of document.querySelectorAll('[data-settings-content]'))content.hidden=content.dataset.settingsContent!==contentPage;
+  if(contentPage==='placeholder'){
+    const p=selected==='skills-settings'?ensureSkillsCatalog():(selected==='plugins-settings'?ensurePluginsCatalog():null);
+    renderSettingsPlaceholder(selected);
+    if(p)void p.then(()=>{if($('#settingsDialog')?.open&&$('#settingsContent')?.dataset.page===selected)renderSettingsPlaceholder(selected)});
+  }
+  $('#settingsPageTitle').textContent=t(settingsPages[selected].title);$('#settingsContent').dataset.page=selected;if(previous!==selected)revealScene(document.querySelector(`[data-settings-content="${contentPage}"]`),'forward');$('#settingsContent')?.scrollTo({top:0});if(updateRoute&&settingsRoutePage())history.replaceState({...history.state,codexWebuiSettings:true},'',withBase(`/settings/${selected}`))
+}
 function filterSettingsNavigation(query=''){const normalized=query.trim().toLocaleLowerCase(),clear=$('#clearSettingsSearch');let visible=0;if(clear)clear.hidden=!normalized;for(const group of document.querySelectorAll('[data-settings-group]')){let groupVisible=0;for(const button of group.querySelectorAll('[data-settings-page]')){const pageId=button.dataset.settingsPage||'',english=(settingsPages[pageId]?.title||'').toLocaleLowerCase(),available=button.dataset.settingsAvailable!=='false',matches=!normalized||button.textContent.toLocaleLowerCase().includes(normalized)||english.includes(normalized)||pageId.toLocaleLowerCase().includes(normalized);button.hidden=!available||!matches;if(!button.hidden){groupVisible++;visible++}}group.hidden=groupVisible===0}$('#settingsNavEmpty').hidden=visible!==0}
 function clearSettingsSearch(){const input=$('#settingsSearch');input.value='';filterSettingsNavigation();input.focus()}
 function showSettingsMobileNavigation(){const dialog=$('#settingsDialog');dialog.dataset.mobilePage='false';revealScene(dialog.querySelector('.settings-nav'),'back');if(!matchMedia('(max-width:480px)').matches)requestAnimationFrame(()=>$('#settingsSearch').focus())}
@@ -1496,8 +1567,8 @@ async function syncWorkspaceContext(path){const requestId=workspaceContextReques
 function syncProjectControl(){const button=$('#composerProjectButton'),label=$('#composerProjectLabel');button.hidden=Boolean(state.active);label.textContent=state.projectless?t('Tasks'):($('#projectName').textContent||t('Project'))}
 function refreshComposerPlaceholder(){const followUpType=state.active?(state.active.source==='cloud'?'cloud':'local'):undefined;$('#prompt').placeholder=resolveComposerPlaceholder({followUpType,composerMode:state.composerMode,cloudStartingState:state.cloudStartingState,isBackgroundSubagentsPanelVisible:state.backgroundAgentsVisible,isGoalModeActive:state.goalMode,isPlanModeActive:state.planMode,placeholderText:state.placeholderText,isHome:!state.active})}
 function resolveHomePrefix(value=''){const raw=String(value||'');if(!raw.startsWith('~'))return raw;return state.config.home?state.config.home+raw.slice(1):(state.config.defaultCwd||'.')}
-function setWorkspace(path,{skipProfiles=false,persist=true}={}){const name=pathBasename(path)||path,resolved=resolveHomePrefix(path);workspaceContextRequestGate.next();state.projectless=false;state.workspaceContext={cwd:resolved,project:name,environment:'Local',branch:null};$('#projectPath').textContent=shortPath(path);$('#projectName').textContent=name;if(persist)lsSet('codex-webui-project',path);syncProjectControl();if(!state.active)showEmpty();if(!$('#summaryPanel').hidden)syncSummaryPanel();syncWorkspaceContext(resolved);if(!skipProfiles&&state.connected)loadPermissionProfiles();renderSideFiles()}
-function setProjectless({persist=true}={}){workspaceContextRequestGate.next();state.projectless=true;state.workspaceContext=null;$('#projectPath').textContent='~';$('#projectName').textContent=t('Tasks');if(persist)lsSet('codex-webui-project','~');syncProjectControl();if(!state.active){$('#threadPath').textContent='';showEmpty()}if(!$('#summaryPanel').hidden)syncSummaryPanel();if(state.connected)loadPermissionProfiles();renderSideFiles()}
+function setWorkspace(path,{skipProfiles=false,persist=true}={}){const name=pathBasename(path)||path,resolved=resolveHomePrefix(path),prevCwd=state.workspaceContext?.cwd||'';workspaceContextRequestGate.next();if(state.projectless||normalizePathKey(prevCwd)!==normalizePathKey(resolved))invalidateCapabilityCatalogs();state.projectless=false;state.workspaceContext={cwd:resolved,project:name,environment:'Local',branch:null};$('#projectPath').textContent=shortPath(path);$('#projectName').textContent=name;if(persist)lsSet('codex-webui-project',path);syncProjectControl();if(!state.active)showEmpty();if(!$('#summaryPanel').hidden)syncSummaryPanel();syncWorkspaceContext(resolved);if(!skipProfiles&&state.connected)loadPermissionProfiles();renderSideFiles()}
+function setProjectless({persist=true}={}){workspaceContextRequestGate.next();if(!state.projectless)invalidateCapabilityCatalogs();state.projectless=true;state.workspaceContext=null;$('#projectPath').textContent='~';$('#projectName').textContent=t('Tasks');if(persist)lsSet('codex-webui-project','~');syncProjectControl();if(!state.active){$('#threadPath').textContent='';showEmpty()}if(!$('#summaryPanel').hidden)syncSummaryPanel();if(state.connected)loadPermissionProfiles();renderSideFiles()}
 function resetReviewState(){state.turnDiffs.clear();state.activeReview=null;expandedEditedFilesTurns.clear();for(const slot of document.querySelectorAll('.turn-edited-files-slot'))slot.replaceChildren();$('#reviewTab').hidden=true;if(!$('#reviewPanelContent').hidden)setSidePanelView('launcher','New tab');renderChanges();syncReviewControls(null)}
 function clearConversationRuntime(){
   clearTimeout(promptFocusPinTimer);
@@ -2550,7 +2621,7 @@ function userImageKey(item,cwd=''){
   return refs?`${cwd}\0${refs}`:'';
 }
 let queuedSyncUntil=0,queuedSyncBaselineTurnId='',localQueuedSeq=0;
-function claimOptimisticUser(item,root){if(String(item.id).startsWith('local-'))return null;const text=textFromInput(item.content),imgKey=userImageKey(item,imageCwd(item)),candidates=[...root.querySelectorAll('.user-turn[data-optimistic-user="true"]')];const el=candidates.find(node=>{if((node.dataset.rawText??node.querySelector('.user-message')?.textContent)!==text)return false;if(!text)return(node.dataset.imageKey||'')===imgKey;return true});if(!el)return null;for(const[id,node]of state.items)if(node===el)state.items.delete(id);delete el.dataset.optimisticUser;delete el.dataset.queued;el.querySelector(':scope > .user-queued-badge')?.remove();state.items.set(item.id,el);return el}
+function claimOptimisticUser(item,root){if(String(item.id).startsWith('local-'))return null;const text=textFromInput(item.content),imgKey=userImageKey(item,imageCwd(item)),candidates=[...root.querySelectorAll('.user-turn[data-optimistic-user="true"]')];const el=candidates.find(node=>{if((node.dataset.claimText??node.dataset.rawText??node.querySelector('.user-message')?.textContent)!==text)return false;if(!text)return(node.dataset.imageKey||'')===imgKey;return true});if(!el)return null;for(const[id,node]of state.items)if(node===el)state.items.delete(id);delete el.dataset.optimisticUser;delete el.dataset.claimText;delete el.dataset.queued;el.querySelector(':scope > .user-queued-badge')?.remove();state.items.set(item.id,el);return el}
 function markUserBubbleQueued(el){
   if(!el)return;
   el.dataset.queued='true';
@@ -2746,6 +2817,8 @@ function upsertItem(item,turnId,root=$('#conversation'),live=true,steering){
     if(steering!==undefined&&steering!==(el.parentElement!==root))placeUserMessage(el,turnId,root,steering);
     const rawText=textFromInput(item.content);
     el.dataset.rawText=rawText;
+    if(typeof item.claimText==='string')el.dataset.claimText=item.claimText;
+    else delete el.dataset.claimText;
     const msgEl=el.querySelector('.user-message');
     const cwd=imageCwd(item);
     const imagesHtml=renderItemImages(item,{cwd,className:'message-image-grid user-message-images'});
@@ -3576,65 +3649,451 @@ async function onServerRequest(req){
   resumeFollowingBeforeUpdate();
   const group=ensureActivity(p.turnId||'approval',$('#conversation'),p.itemId),model=buildApprovalModel(req),card=document.createElement('section');card.className='approval-card';card.dataset.codexApprovalSurface='';card.innerHTML=`<div class="approval-content"><div class="approval-identity">${approvalIcon(model.kind)}<span>${escapeHtml(model.identity)}</span></div><div class="approval-title">${escapeHtml(model.title)}</div>${model.subtitle?`<div class="approval-subtitle">${escapeHtml(shortPath(model.subtitle))}</div>`:''}${model.reason?`<div class="approval-reason"><span>Reason</span><p>${escapeHtml(model.reason)}</p></div>`:''}</div><div class="approval-body">${approvalBody(model,p)}</div><form class="approval-actions">${model.leading?`<button type="button" class="approval-leading">${escapeHtml(model.leading.label)}</button>`:''}<div class="approval-actions-main"><button type="button" class="approval-deny">${escapeHtml(model.deny.label)}</button>${model.scoped?`<div class="approval-split"><button type="submit" class="approval-primary">${escapeHtml(model.primary.label)}</button><button type="button" class="approval-menu-toggle" aria-label="Approval options" aria-expanded="false">${fastIcon('chevronDown')}</button><div class="approval-menu" hidden><button type="button" class="approval-scoped">${escapeHtml(model.scoped.label)}</button></div></div>`:`<button type="submit" class="approval-primary">${escapeHtml(model.primary.label)}</button>`}</div></form>`;group.after(card);state.requestCards.set(req.id,{card,group,itemId:p.itemId});setApprovalWaiting(group,p.itemId,true);const answer=(decision)=>{const buttons=[...card.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);respondToCodex(req.id,model.kind==='permission'?decision:{decision}).then(()=>{setApprovalWaiting(group,p.itemId,false);card.remove();state.requestCards.delete(req.id)}).catch(error=>{buttons.forEach(b=>b.disabled=false);setApprovalWaiting(group,p.itemId,true);if(!error?.silentTransportSwitch)toast(error.message)})};card.querySelector('form').onsubmit=e=>{e.preventDefault();answer(model.primary.decision)};card.querySelector('.approval-deny').onclick=()=>answer(model.deny.decision);card.querySelector('.approval-scoped')?.addEventListener('click',()=>answer(model.scoped.decision));card.querySelector('.approval-leading')?.addEventListener('click',()=>answer(model.leading.decision));card.querySelector('.approval-review-link')?.addEventListener('click',()=>openReviewPanel(diffForTurn(p.turnId)));const menuToggle=card.querySelector('.approval-menu-toggle'),menu=card.querySelector('.approval-menu');menuToggle?.addEventListener('click',event=>{event.stopPropagation();const open=menu.hidden;menu.hidden=!open;menuToggle.setAttribute('aria-expanded',String(open))});scrollBottom()}
 const slashCommandCatalog=[
-  {id:'model',title:'Model',description:'Choose model and reasoning effort',icon:'wrench'},
-  {id:'plan',title:'Plan mode',description:'Turn plan mode on',icon:'list'},
+  {id:'model',title:'Model',description:'Choose model',icon:'wrench'},
+  {id:'plan',title:'Plan mode',description:'Turn plan mode on',icon:'list',dynamicDescription:()=>state.planMode?'Turn plan mode off':'Turn plan mode on'},
+  {id:'permissions',title:'Permissions',description:'Change approval and sandbox mode',icon:'shield'},
   {id:'project',title:'Project',description:'Choose project for new tasks',icon:'folderOpen'},
   {id:'reasoning',title:'Reasoning',description:'Choose reasoning effort',icon:'wrench'},
+  {id:'new',title:'New chat',description:'Start a new conversation',icon:'plus'},
+  {id:'mention',title:'Mention',description:'Reference files, skills, plugins, or tasks',icon:'messageSquare'},
+  {id:'attach',title:'Attach file',description:'Upload files or images',icon:'paperclip'},
+  {id:'skills',title:'Skills',description:'Browse and insert available skills',icon:'command'},
+  {id:'plugins',title:'Plugins',description:'Browse installed plugins and apps',icon:'globe'},
   {id:'init',title:'Init',description:'Create an AGENTS.md file with instructions for Codex',icon:'file'},
   {id:'mcp',title:'MCP',description:'Show MCP server status',icon:'wrench'},
+  {id:'diff',title:'Diff',description:'Open the review diff panel',icon:'fileDiff',requiresThread:true},
+  {id:'review',title:'Code review',description:'Review uncommitted changes in this task',icon:'eye',requiresThread:true},
   {id:'compact',title:'Compact',description:"Compact this task's context",icon:'list',requiresThread:true},
-  {id:'status',title:'Status',description:'Show task id, context usage, and rate limits',icon:'info',requiresThread:true},
+  {id:'fork',title:'Fork',description:'Fork this task into a new chat',icon:'gitBranch',requiresThread:true},
+  {id:'rename',title:'Rename',description:'Rename this chat',icon:'pencil',requiresThread:true},
+  {id:'archive',title:'Archive',description:'Archive this chat',icon:'archive',requiresThread:true},
+  {id:'goal',title:'Goal',description:'View or set the goal for this task',icon:'info',requiresThread:true},
+  {id:'status',title:'Status',description:'Show task id, context usage, and rate limits',icon:'info'},
+  {id:'help',title:'Help',description:'Show keyboard shortcuts',icon:'circleHelp'},
 ];
-function closeComposerAutocomplete(){clearTimeout(mentionSearchTimer);mentionSearchController?.abort();mentionSearchController=null;const menu=$('#composerAutocomplete');autocompleteState.requestId++;menu.hidden=true;menu.replaceChildren();delete menu.dataset.type;autocompleteState.match=null;autocompleteState.items=[];autocompleteState.selected=0;autocompleteState.message=''}
-function renderComposerAutocomplete(){const menu=$('#composerAutocomplete'),items=autocompleteState.items;menu.innerHTML='';menu.dataset.type=autocompleteState.match?.type||'';menu.setAttribute('aria-label',t(autocompleteState.match?.type==='slash'?'Slash command menu':'Mention menu'));if(!items.length){const empty=document.createElement('div');empty.className='autocomplete-empty';empty.textContent=t(autocompleteState.message||(autocompleteState.match?.type==='mention'?'Type to search for files':'No commands'));menu.append(empty)}else for(const[index,item]of items.entries()){const button=document.createElement('button');button.type='button';button.className='autocomplete-item'+(index===autocompleteState.selected?' selected':'');button.dataset.autocompleteId=item.id;button.role='option';button.setAttribute('aria-selected',String(index===autocompleteState.selected));const label=item.source?item.title:t(item.title),desc=item.source==='task'?`${t('Task')} · ${item.pathLabel||item.description}`:(item.source?t(item.description):t(item.description));button.innerHTML=`${fastIcon(item.icon||'file')}<span class="autocomplete-copy"><strong class="autocomplete-title">${escapeHtml(label)}</strong><small class="autocomplete-description">${escapeHtml(desc)}</small></span>`;button.onpointerdown=event=>event.preventDefault();button.onclick=()=>selectComposerAutocomplete(index);menu.append(button)}menu.hidden=false;menu.querySelector('.autocomplete-item.selected')?.scrollIntoView({block:'nearest'})}
+function refreshOpenAutocompleteIfType(types){
+  const type=autocompleteState.match?.type;
+  if(type&&types.includes(type)&&$('#composerAutocomplete')?.hidden===false){
+    searchMentionSuggestions(autocompleteState.match,{skipRemoteFiles:type==='mention'});
+  }
+}
+async function ensureSkillsCatalog({force=false}={}){
+  const cwd=currentComposerCwd(),cwdKey=normalizePathKey(cwd);
+  if(!state.connected)return skillsCatalog.cwd===cwdKey?skillsCatalog.items:[];
+  const fresh=!force&&skillsCatalog.cwd===cwdKey&&skillsCatalog.fetchedAt>0&&Date.now()-skillsCatalog.fetchedAt<CATALOG_CACHE_TTL_MS;
+  if(fresh)return skillsCatalog.items;
+  if(skillsCatalog.promise&&skillsCatalog.cwd===cwdKey&&!force)return skillsCatalog.promise;
+  if(skillsCatalog.cwd!==cwdKey){skillsCatalog.items=[];skillsCatalog.fetchedAt=0;skillsCatalog.error=''}
+  const requestCwd=cwd,requestKey=cwdKey,gate=skillsCatalogGate.next();
+  skillsCatalog.cwd=requestKey;
+  skillsCatalog.error='';
+  const task=(async()=>{
+    try{
+      const res=await rpc('skills/list',{...(requestCwd?{cwds:[requestCwd]}:{}),...(force?{forceReload:true}:{})});
+      if(!skillsCatalogGate.isCurrent(gate)||skillsCatalog.cwd!==requestKey)return skillsCatalog.cwd===requestKey?skillsCatalog.items:[];
+      const entry=Array.isArray(res?.data)?res.data[0]:null;
+      const seenPaths=new Set();
+      const nameCounts=new Map();
+      const rawItems=[];
+      for(const s of Array.isArray(entry?.skills)?entry.skills:[]){
+        if(!s?.name||!s?.path)continue;
+        const pKey=`${s.name}\0${s.path.toLowerCase()}`;
+        if(seenPaths.has(pKey))continue;
+        seenPaths.add(pKey);
+        nameCounts.set(s.name,(nameCounts.get(s.name)||0)+1);
+        rawItems.push(s);
+      }
+      const items=rawItems.map(s=>({
+        ...s,
+        uid:nameCounts.get(s.name)>1?`skill:${s.name}#${s.pluginId||s.scope}:${shortHash(s.path)}`:`skill:${s.name}`,
+      }));
+      skillsCatalog.items=items;
+      skillsCatalog.fetchedAt=Date.now();
+      skillsCatalog.error='';
+      refreshOpenAutocompleteIfType(['skill','mention']);
+      return items;
+    }catch(error){
+      if(skillsCatalogGate.isCurrent(gate)&&skillsCatalog.cwd===requestKey){
+        skillsCatalog.error=error?.message||'Could not load skills';
+      }
+      return skillsCatalog.cwd===requestKey?skillsCatalog.items:[];
+    }finally{
+      if(skillsCatalog.promise===task)skillsCatalog.promise=null;
+    }
+  })();
+  skillsCatalog.promise=task;
+  return task;
+}
+function shortHash(value=''){let h=0;const s=String(value);for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))>>>0;return h.toString(36)}
+async function ensurePluginsCatalog({force=false}={}){
+  const cwd=currentComposerCwd(),cwdKey=normalizePathKey(cwd),threadId=state.active?.id||'';
+  if(!state.connected)return pluginsCatalog.cwd===cwdKey?pluginsCatalog:{cwd:cwdKey,items:[],apps:[],error:''};
+  const fresh=!force&&pluginsCatalog.cwd===cwdKey&&pluginsCatalog.appsThreadId===threadId&&pluginsCatalog.fetchedAt>0&&Date.now()-pluginsCatalog.fetchedAt<CATALOG_CACHE_TTL_MS;
+  if(fresh)return pluginsCatalog;
+  if(pluginsCatalog.promise&&pluginsCatalog.cwd===cwdKey&&pluginsCatalog.appsThreadId===threadId&&!force)return pluginsCatalog.promise;
+  if(pluginsCatalog.cwd!==cwdKey){pluginsCatalog.items=[];pluginsCatalog.apps=[];pluginsCatalog.fetchedAt=0;pluginsCatalog.error=''}
+  const requestCwd=cwd,requestKey=cwdKey,gate=pluginsCatalogGate.next();
+  pluginsCatalog.cwd=requestKey;
+  pluginsCatalog.appsThreadId=threadId;
+  pluginsCatalog.error='';
+  const task=(async()=>{
+    let pluginErr=null,appErr=null;
+    try{
+      const [pluginRes,appRes]=await Promise.all([
+        rpc('plugin/installed',requestCwd?{cwds:[requestCwd]}:{}).catch(err=>{pluginErr=err;return null}),
+        rpc('app/installed',threadId?{threadId}:{}).catch(err=>{appErr=err;return null}),
+      ]);
+      if(!pluginsCatalogGate.isCurrent(gate)||pluginsCatalog.cwd!==requestKey)return pluginsCatalog;
+      if(pluginErr&&appErr)throw pluginErr;
+      if(!pluginErr){
+        const items=[];
+        const seen=new Set();
+        for(const market of Array.isArray(pluginRes?.marketplaces)?pluginRes.marketplaces:[]){
+          for(const p of Array.isArray(market?.plugins)?market.plugins:[]){
+            if(!p?.id||!p.installed||seen.has(p.id))continue;
+            seen.add(p.id);
+            items.push({...p,marketplace:market.displayName||market.name||''});
+          }
+        }
+        pluginsCatalog.items=items;
+      }
+      if(!appErr){
+        pluginsCatalog.apps=Array.isArray(appRes?.apps)?appRes.apps.filter(a=>a?.id):[];
+      }
+      if(!pluginErr&&!appErr)pluginsCatalog.fetchedAt=Date.now();
+      else pluginsCatalog.error=(pluginErr||appErr)?.message||'Could not load plugins';
+      refreshOpenAutocompleteIfType(['mention']);
+      return pluginsCatalog;
+    }catch(error){
+      if(pluginsCatalogGate.isCurrent(gate)&&pluginsCatalog.cwd===requestKey){
+        pluginsCatalog.error=error?.message||'Could not load plugins';
+      }
+      return pluginsCatalog;
+    }finally{
+      if(pluginsCatalog.promise===task)pluginsCatalog.promise=null;
+    }
+  })();
+  pluginsCatalog.promise=task;
+  return task;
+}
+function closeComposerAutocomplete(){clearTimeout(mentionSearchTimer);mentionSearchController?.abort();mentionSearchController=null;const menu=$('#composerAutocomplete');autocompleteState.requestId++;menu.hidden=true;menu.replaceChildren();delete menu.dataset.type;autocompleteState.match=null;autocompleteState.items=[];autocompleteState.selected=0;autocompleteState.selectedId='';autocompleteState.message=''}
+function renderComposerAutocomplete(){
+  const menu=$('#composerAutocomplete'),items=autocompleteState.items,matchType=autocompleteState.match?.type||'';
+  menu.innerHTML='';
+  menu.dataset.type=matchType;
+  const ariaLabel=matchType==='slash'?'Slash command menu':(matchType==='skill'?'Skills menu':'Mention menu');
+  menu.setAttribute('aria-label',t(ariaLabel));
+  if(items.length){
+    if(autocompleteState.selectedId){
+      const matchIndex=items.findIndex(it=>it.id===autocompleteState.selectedId);
+      if(matchIndex>=0)autocompleteState.selected=matchIndex;
+    }
+    autocompleteState.selected=Math.max(0,Math.min(autocompleteState.selected,items.length-1));
+    autocompleteState.selectedId=items[autocompleteState.selected]?.id||'';
+  }else{
+    autocompleteState.selected=0;
+    autocompleteState.selectedId='';
+  }
+  if(matchType==='mention'&&!(autocompleteState.match?.query||'').trim()&&items.length){
+    const hint=document.createElement('div');
+    hint.className='autocomplete-hint';
+    hint.textContent=t('Type to search for files');
+    menu.append(hint);
+  }
+  if(!items.length){
+    const empty=document.createElement('div');
+    empty.className='autocomplete-empty';
+    empty.textContent=t(autocompleteState.message||(matchType==='mention'?'Type to search for files':(matchType==='skill'?'No matching skills':'No commands')));
+    menu.append(empty);
+  }else{
+    let lastGroup='';
+    for(const[index,item]of items.entries()){
+      if(item.group&&item.group!==lastGroup){
+        lastGroup=item.group;
+        const head=document.createElement('div');
+        head.className='autocomplete-group-label';
+        head.textContent=t(item.group);
+        menu.append(head);
+      }
+      const button=document.createElement('button');
+      button.type='button';
+      button.className='autocomplete-item'+(index===autocompleteState.selected?' selected':'');
+      button.dataset.autocompleteId=item.id;
+      button.role='option';
+      button.setAttribute('aria-selected',String(index===autocompleteState.selected));
+      const label=item.source?item.title:t(item.title);
+      const rawDesc=typeof item.dynamicDescription==='function'?item.dynamicDescription():item.description;
+      const isStaticDesc=!item.source||item.source==='action'||(item.source==='app'&&(rawDesc==='App'||rawDesc==='Connected app'))||((item.source==='file'||item.source==='folder')&&(rawDesc==='File'||rawDesc==='Folder'));
+      const desc=item.source==='task'?`${t('Task')} · ${item.pathLabel||rawDesc}`:(item.source==='agent'?`${t('Agent')} · ${rawDesc}`:(isStaticDesc?t(rawDesc||''):String(rawDesc||'')));
+      const badge=item.badge?`<span class="autocomplete-badge">${escapeHtml(t(item.badge))}</span>`:'';
+      button.innerHTML=`${fastIcon(item.icon||'file')}<span class="autocomplete-copy"><span class="autocomplete-head"><strong class="autocomplete-title">${escapeHtml(label)}</strong>${badge}</span><small class="autocomplete-description" data-i18n-ignore>${escapeHtml(desc)}</small></span>`;
+      button.onpointerdown=event=>event.preventDefault();
+      button.onclick=()=>selectComposerAutocomplete(index);
+      menu.append(button);
+    }
+  }
+  menu.hidden=false;
+  menu.querySelector('.autocomplete-item.selected')?.scrollIntoView({block:'nearest'});
+}
 function currentComposerCwd(){if(state.projectless&&!state.active)return'';const path=state.active?.cwd||$('#projectPath').textContent||state.config.defaultCwd;return resolveHomePrefix(path)}
-function searchMentionSuggestions(match){
-  clearTimeout(mentionSearchTimer);
-  mentionSearchController?.abort();
-  mentionSearchController=null;
-  const query=match.query.trim(),requestId=++autocompleteState.requestId;
-  if(!query){autocompleteState.items=[];autocompleteState.message=state.projectless&&!state.active?'Choose a project to mention files':'Type to search for files';renderComposerAutocomplete();return}
-  const needle=query.toLowerCase();
-  const tasks=state.threads.filter(thread=>titleOf(thread).toLowerCase().includes(needle)).slice(0,5).map(thread=>({id:`task:${thread.id}`,source:'task',threadId:thread.id,title:titleOf(thread),pathLabel:shortPath(thread.cwd),description:`Task · ${shortPath(thread.cwd)}`,icon:'messageSquare'}));
+function skillScopeLabel(scope,pluginId){if(pluginId)return'Plugin';if(scope==='system')return'System';if(scope==='repo')return'Repo';return'User'}
+function buildSkillSuggestions(needle,limit=30){
+  const cwdKey=normalizePathKey(currentComposerCwd());
+  if(skillsCatalog.cwd!==cwdKey)return[];
+  return skillsCatalog.items
+    .filter(s=>s.enabled!==false)
+    .filter(s=>{
+      if(!needle)return true;
+      return `${s.name} ${s.displayName||''} ${s.description||''} ${s.pluginId||''}`.toLowerCase().includes(needle);
+    })
+    .sort((a,b)=>{
+      const aName=(a.displayName||a.name).toLowerCase(),bName=(b.displayName||b.name).toLowerCase();
+      const score=s=>{
+        const n=s.name.toLowerCase(),d=(s.displayName||'').toLowerCase();
+        if(!needle)return s.pluginId?1:(s.scope==='system'?2:0);
+        if(n===needle||d===needle)return 0;
+        if(n.startsWith(needle)||d.startsWith(needle))return 1;
+        return 2;
+      };
+      return score(a)-score(b)||aName.localeCompare(bName);
+    })
+    .slice(0,limit)
+    .map(s=>({
+      id:s.uid||`skill:${s.name}`,
+      source:'skill',
+      group:'Skills',
+      name:s.name,
+      path:s.path,
+      title:s.displayName||s.name,
+      description:s.description||s.name,
+      badge:skillScopeLabel(s.scope,s.pluginId),
+      icon:'command',
+    }));
+}
+function buildLocalMentionGroups(needle,isEmpty){
+  const cwdKey=normalizePathKey(currentComposerCwd());
+  const agents=[...state.sideTasks.values()]
+    .filter(task=>{
+      if(!needle)return true;
+      return `${task.agentPath||''} ${task.model||''} ${task.prompt||''} ${task.threadId||''}`.toLowerCase().includes(needle);
+    })
+    .slice(0,isEmpty?3:5)
+    .map(task=>{
+      const label=(task.agentPath||task.model||task.threadId||'Agent').replace(/\s+/g,' ').trim();
+      return {
+        id:`agent:${task.threadId}`,
+        source:'agent',
+        group:'Agents',
+        threadId:task.threadId,
+        title:label,
+        description:(task.message||task.prompt||task.status||'running').replace(/\s+/g,' ').trim().slice(0,120),
+        badge:task.status==='completed'?'Done':'Running',
+        icon:'userRound',
+      };
+    });
+  const tasks=isEmpty?[]:state.threads
+    .filter(thread=>titleOf(thread).toLowerCase().includes(needle))
+    .slice(0,5)
+    .map(thread=>({
+      id:`task:${thread.id}`,
+      source:'task',
+      group:'Tasks',
+      threadId:thread.id,
+      title:titleOf(thread),
+      pathLabel:shortPath(thread.cwd),
+      description:`Task · ${shortPath(thread.cwd)}`,
+      icon:'messageSquare',
+    }));
+  const skills=buildSkillSuggestions(needle,isEmpty?4:6);
+  const plugins=[];
+  if(pluginsCatalog.cwd===cwdKey){
+    for(const p of pluginsCatalog.items){
+      if(!p.enabled)continue;
+      if(needle&&!`${p.name} ${p.displayName||''} ${p.shortDescription||''} ${p.id}`.toLowerCase().includes(needle))continue;
+      plugins.push({
+        id:`plugin:${p.id}`,
+        source:'plugin',
+        group:'Plugins',
+        pluginId:p.id,
+        name:p.displayName||p.name,
+        title:p.displayName||p.name,
+        description:p.shortDescription||p.marketplace||p.id,
+        badge:'Plugin',
+        icon:'globe',
+      });
+      if(plugins.length>=(isEmpty?3:4))break;
+    }
+  }
+  const apps=[];
+  if(pluginsCatalog.cwd===cwdKey){
+    for(const a of pluginsCatalog.apps){
+      if(!a.enabled)continue;
+      if(needle&&!`${a.name} ${a.id}`.toLowerCase().includes(needle))continue;
+      apps.push({
+        id:`app:${a.id}`,
+        source:'app',
+        group:'Plugins',
+        appId:a.id,
+        name:a.name,
+        title:a.name,
+        description:a.callable?'Connected app':'App',
+        badge:'App',
+        icon:'globe',
+      });
+      if(plugins.length+apps.length>=(isEmpty?4:6))break;
+    }
+  }
+  return {agents,tasks,skills,plugins:[...plugins,...apps]};
+}
+function changedFileSuggestions(isEmpty,needle){
+  const items=[];
+  for(const rawPath of state.changes.keys()){
+    const clean=String(rawPath||'').replace(/\\/g,'/').trim();
+    if(!clean||clean==='Changed file')continue;
+    if(needle&&!clean.toLowerCase().includes(needle))continue;
+    const parts=clean.split('/');
+    items.push({
+      id:`file:${clean}`,
+      source:'file',
+      group:'Changed files',
+      path:clean,
+      title:parts.at(-1),
+      description:parts.length>1?parts.slice(0,-1).join('/'):'File',
+      icon:'fileDiff',
+    });
+    if(items.length>=(isEmpty?4:5))break;
+  }
+  return items;
+}
+function searchMentionSuggestions(match,{skipRemoteFiles=false}={}){
+  if(!skipRemoteFiles){
+    clearTimeout(mentionSearchTimer);
+    mentionSearchController?.abort();
+    mentionSearchController=null;
+  }
+  const query=match.query.trim(),needle=query.toLowerCase();
+  if(match.type==='skill'){
+    void ensureSkillsCatalog();
+    const skills=buildSkillSuggestions(needle,40);
+    if(!skills.length&&!skillsCatalog.promise&&/^[A-Z][A-Z0-9_]+$/.test(query)){closeComposerAutocomplete();return}
+    autocompleteState.items=skills;
+    autocompleteState.selected=0;
+    autocompleteState.selectedId='';
+    autocompleteState.message=skills.length?'':(skillsCatalog.promise?'Loading skills…':'No matching skills');
+    renderComposerAutocomplete();
+    return;
+  }
+  const isEmpty=!query;
+  void ensureSkillsCatalog();
+  void ensurePluginsCatalog();
+  const {agents,tasks,skills,plugins}=buildLocalMentionGroups(needle,isEmpty);
+  const changed=changedFileSuggestions(isEmpty,needle);
   const cwd=currentComposerCwd();
-  if(!cwd){autocompleteState.items=[{id:'choose-project',source:'action',title:'Choose project',description:'Select a project to mention files',icon:'folderOpen'},...tasks];autocompleteState.selected=0;autocompleteState.message='';renderComposerAutocomplete();return}
-  autocompleteState.items=tasks;
-  autocompleteState.message=tasks.length?'':'Searching files…';
+  const combineLocal=(files=[])=>{
+    const seenFiles=new Set();
+    const uniqueFiles=[];
+    for(const item of [...changed,...files]){
+      const key=item.path.toLowerCase();
+      if(seenFiles.has(key))continue;
+      seenFiles.add(key);
+      uniqueFiles.push(item);
+    }
+    return [...uniqueFiles,...agents,...skills,...plugins,...tasks];
+  };
+  if(!cwd){
+    const action=isEmpty?[{id:'choose-project',source:'action',group:'Files',title:'Choose project',description:'Select a project to mention files',icon:'folderOpen'}]:[{id:'choose-project',source:'action',group:'Files',title:'Choose project',description:'Select a project to mention files',icon:'folderOpen'}];
+    autocompleteState.items=[...action,...agents,...skills,...plugins,...tasks];
+    autocompleteState.selected=0;
+    autocompleteState.message=state.projectless&&!state.active?'Choose a project to mention files':'Type to search for files';
+    renderComposerAutocomplete();
+    return;
+  }
+  if(skipRemoteFiles){
+    const prevFiles=autocompleteState.items.filter(it=>(it.source==='file'||it.source==='folder')&&it.group!=='Changed files');
+    autocompleteState.items=combineLocal(prevFiles);
+    autocompleteState.selected=Math.min(autocompleteState.selected,Math.max(0,autocompleteState.items.length-1));
+    autocompleteState.message=autocompleteState.items.length?'':(isEmpty?'Type to search for files':'No files, skills, or tasks found');
+    renderComposerAutocomplete();
+    return;
+  }
+  const requestId=++autocompleteState.requestId;
+  autocompleteState.items=combineLocal();
+  autocompleteState.selected=0;
+  autocompleteState.message=autocompleteState.items.length?'':(isEmpty?'Type to search for files':'Searching files…');
   renderComposerAutocomplete();
   mentionSearchTimer=setTimeout(async()=>{
     const controller=new AbortController();
     mentionSearchController=controller;
     try{
-      const response=await fetch(withBase(`/api/files/search?cwd=${encodeURIComponent(cwd)}&query=${encodeURIComponent(query)}`),{cache:'no-store',signal:controller.signal});
+      const url=`/api/files/search?cwd=${encodeURIComponent(cwd)}&query=${encodeURIComponent(query)}${isEmpty?'&includeEmpty=1':''}`;
+      const response=await fetch(withBase(url),{cache:'no-store',signal:controller.signal});
       const data=await response.json();
       if(!response.ok)throw new Error(data.error||'File search unavailable');
-      if(requestId!==autocompleteState.requestId||autocompleteState.match?.type!=='mention'||autocompleteState.match.query!==match.query)return;
-      const files=(data.items||[]).map(item=>{const parts=item.path.split('/');return{id:`${item.kind}:${item.path}`,source:item.kind,path:item.path,title:parts.at(-1),description:parts.length>1?parts.slice(0,-1).join('/'):(item.kind==='folder'?'Folder':'File'),icon:item.kind==='folder'?'folderOpen':'file'}});
-      autocompleteState.items=[...files,...tasks];
+      if(requestId!==autocompleteState.requestId||autocompleteState.match?.type!=='mention'||autocompleteState.match.query!==match.query||normalizePathKey(cwd)!==normalizePathKey(currentComposerCwd()))return;
+      const files=(data.items||[]).slice(0,isEmpty?5:30).map(item=>{
+        const parts=item.path.split('/');
+        return {
+          id:`${item.kind}:${item.path}`,
+          source:item.kind,
+          group:isEmpty?'Project files':'Files',
+          path:item.path,
+          title:parts.at(-1),
+          description:parts.length>1?parts.slice(0,-1).join('/'):(item.kind==='folder'?'Folder':'File'),
+          icon:item.kind==='folder'?'folderOpen':'file',
+        };
+      });
+      const latest=buildLocalMentionGroups(needle,isEmpty);
+      const seenFiles=new Set();
+      const uniqueFiles=[];
+      for(const item of [...changedFileSuggestions(isEmpty,needle),...files]){
+        const key=item.path.toLowerCase();
+        if(seenFiles.has(key))continue;
+        seenFiles.add(key);
+        uniqueFiles.push(item);
+      }
+      autocompleteState.items=[...uniqueFiles,...latest.agents,...latest.skills,...latest.plugins,...latest.tasks];
       autocompleteState.selected=0;
-      autocompleteState.message=autocompleteState.items.length?'':'No files or tasks found';
+      autocompleteState.message=autocompleteState.items.length?'':(isEmpty?'Type to search for files':'No files, skills, or tasks found');
       renderComposerAutocomplete();
     }catch(error){
       if(error?.name==='AbortError'||requestId!==autocompleteState.requestId)return;
-      autocompleteState.items=tasks;
-      autocompleteState.message=tasks.length?'':error.message;
+      autocompleteState.items=combineLocal();
+      autocompleteState.message=autocompleteState.items.length?'':error.message;
       renderComposerAutocomplete();
     }
-  },140);
+  },isEmpty?0:140);
 }
-function updateComposerAutocomplete(){const input=$('#prompt'),match=getComposerAutocomplete(input.value,input.selectionStart??input.value.length);if(!match){closeComposerAutocomplete();return}autocompleteState.match=match;autocompleteState.selected=0;if(match.type==='slash'){clearTimeout(mentionSearchTimer);mentionSearchController?.abort();autocompleteState.requestId++;const query=match.query.trim().toLowerCase();autocompleteState.items=slashCommandCatalog.filter(item=>(!item.requiresThread||state.active)&&(item.id.includes(query)||item.title.toLowerCase().includes(query)||t(item.title).toLowerCase().includes(query)));autocompleteState.message='';renderComposerAutocomplete();return}searchMentionSuggestions(match)}
-function moveComposerAutocomplete(delta){if(!autocompleteState.items.length)return;autocompleteState.selected=(autocompleteState.selected+delta+autocompleteState.items.length)%autocompleteState.items.length;renderComposerAutocomplete()}
+function updateComposerAutocomplete(){
+  const input=$('#prompt'),match=getComposerAutocomplete(input.value,input.selectionStart??input.value.length);
+  if(!match){closeComposerAutocomplete();return}
+  autocompleteState.match=match;
+  autocompleteState.selected=0;
+  if(match.type==='slash'){
+    clearTimeout(mentionSearchTimer);mentionSearchController?.abort();mentionSearchController=null;
+    autocompleteState.requestId++;
+    const query=match.query.trim().toLowerCase();
+    autocompleteState.items=slashCommandCatalog.filter(item=>(!item.requiresThread||state.active)&&(item.id.includes(query)||item.title.toLowerCase().includes(query)||t(item.title).toLowerCase().includes(query)));
+    autocompleteState.message='';
+    renderComposerAutocomplete();
+    return;
+  }
+  searchMentionSuggestions(match);
+}
+function moveComposerAutocomplete(delta){if(!autocompleteState.items.length)return;autocompleteState.selected=(autocompleteState.selected+delta+autocompleteState.items.length)%autocompleteState.items.length;autocompleteState.selectedId=autocompleteState.items[autocompleteState.selected]?.id||'';renderComposerAutocomplete()}
 function setPlanMode(active){state.planMode=Boolean(active);refreshComposerPlaceholder();syncPermissionControl()}
 function applyAutocompleteToken(match,replacement){const input=$('#prompt'),result=applyComposerSuggestion(input.value,match,replacement);input.value=result.text;input.setSelectionRange(result.cursor,result.cursor);resizePrompt()}
-function mentionTokenValue(mention){return mention.source==='file'||mention.source==='folder'?mention.path:mention.title}
+function mentionTokenValue(mention){
+  if(mention.source==='file'||mention.source==='folder')return mention.path;
+  if(mention.source==='skill')return mention.name||mention.title;
+  return mention.title||mention.name||'';
+}
 function pruneRemovedMentions(){
   if(!state.composerMentions.length)return;
   const text=$('#prompt').value;
   const next=state.composerMentions.filter(mention=>{
     const token=mentionTokenValue(mention);
     if(!token)return true;
-    const escaped=token.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-    return new RegExp(`(?:^|\\s)@${escaped}(?=\\s|[.,;:!?)]|$)`).test(text);
+    return hasMentionTokenInText(text,token,mention.trigger||'@');
   });
   if(next.length!==state.composerMentions.length){
     state.composerMentions=next;
@@ -3676,7 +4135,23 @@ function renderContextTray(){
     chip.append(label,remove);
     tray.append(chip);
   }
-  for(const mention of state.composerMentions){const chip=document.createElement('div');chip.className='composer-context-chip';chip.dataset.contextId=mention.id;chip.innerHTML=`${fastIcon(mention.icon||'file')}<span>${escapeHtml(mention.title)}</span><button type="button" aria-label="Remove ${escapeHtml(mention.title)}">${fastIcon('x')}</button>`;chip.querySelector('button').onclick=()=>{const input=$('#prompt'),token=mentionTokenValue(mention);input.value=removeMentionFromText(input.value,token);state.composerMentions=state.composerMentions.filter(item=>item.id!==mention.id);renderContextTray();resizePrompt();scheduleDraftSave();input.focus()};tray.append(chip)}
+  for(const mention of state.composerMentions){
+    const chip=document.createElement('div');
+    chip.className='composer-context-chip';
+    chip.dataset.contextId=mention.id;
+    const removeLabel=`${t('Remove')} ${mention.title}`;
+    chip.innerHTML=`${fastIcon(mention.icon||'file')}<span data-i18n-ignore>${escapeHtml(mention.title)}</span><button type="button" aria-label="${escapeHtml(removeLabel)}">${fastIcon('x')}</button>`;
+    chip.querySelector('button').onclick=()=>{
+      const input=$('#prompt'),token=mentionTokenValue(mention);
+      input.value=removeMentionFromText(input.value,token,mention.trigger||'@');
+      state.composerMentions=state.composerMentions.filter(item=>item.id!==mention.id);
+      renderContextTray();
+      resizePrompt();
+      scheduleDraftSave();
+      input.focus();
+    };
+    tray.append(chip);
+  }
   tray.hidden=!state.composerMentions.length&&!state.composerAttachments.length;
   syncComposerMenuOffset();
 }
@@ -3880,7 +4355,393 @@ async function runCompactCommand(){
     if(!error?.silentTransportSwitch)toast(`${t('Could not compact context')}: ${error.message}`,5200);
   }
 }
-function selectComposerAutocomplete(index=autocompleteState.selected){const item=autocompleteState.items[index],match=autocompleteState.match;if(!item||!match)return;const id=item.id;if(item.source==='action'&&id==='choose-project'){closeComposerAutocomplete();openFolderPicker()}else if(item.source==='file'||item.source==='folder'){applyAutocompleteToken(match,`@${item.path}`);if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item});renderContextTray();closeComposerAutocomplete()}else if(item.source==='task'){applyAutocompleteToken(match,`@${item.title}`);if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item});renderContextTray();closeComposerAutocomplete()}else{if(id==='init')applyAutocompleteToken(match,'/init');else clearAutocompleteToken(match);closeComposerAutocomplete();if(id==='plan'){setPlanMode(!state.planMode)}else if(id==='model'||id==='reasoning'){openModelMenu()}else if(id==='project'){openFolderPicker()}else if(id==='mcp'){void openMcpDialog()}else if(id==='compact'){void runCompactCommand()}else if(id==='status'){openStatusDialog()}}if(id!=='mcp'&&id!=='status')requestAnimationFrame(()=>$('#prompt').focus())}
+function insertSkillIntoComposer(skill){
+  const input=$('#prompt');
+  if(!input||!skill?.name||!skill?.path)return;
+  const current=input.value;
+  const start=input.selectionStart??current.length;
+  const end=input.selectionEnd??start;
+  const prefix=start>0&&!/\s$/.test(current.slice(0,start))?' ':'';
+  const suffix=end<current.length&&/^\s/.test(current.slice(end))?'':' ';
+  const token=`$${skill.name}`;
+  input.value=current.slice(0,start)+prefix+token+suffix+current.slice(end);
+  const nextPos=start+prefix.length+token.length+suffix.length;
+  input.setSelectionRange(nextPos,nextPos);
+  const entry={id:skill.uid||`skill:${skill.name}`,source:'skill',trigger:'$',name:skill.name,path:skill.path,title:skill.displayName||skill.name,icon:'command'};
+  if(!state.composerMentions.some(m=>m.id===entry.id))state.composerMentions.push(entry);
+  renderContextTray();
+  resizePrompt();
+  scheduleDraftSave();
+  requestAnimationFrame(()=>input.focus());
+}
+function insertNamedMentionIntoComposer(entry){
+  const input=$('#prompt');
+  if(!input||!entry?.title)return;
+  const current=input.value;
+  const start=input.selectionStart??current.length;
+  const end=input.selectionEnd??start;
+  const prefix=start>0&&!/\s$/.test(current.slice(0,start))?' ':'';
+  const suffix=end<current.length&&/^\s/.test(current.slice(end))?'':' ';
+  const token=`@${entry.title}`;
+  input.value=current.slice(0,start)+prefix+token+suffix+current.slice(end);
+  const nextPos=start+prefix.length+token.length+suffix.length;
+  input.setSelectionRange(nextPos,nextPos);
+  const record={...entry,trigger:'@'};
+  if(!state.composerMentions.some(m=>m.id===record.id))state.composerMentions.push(record);
+  renderContextTray();
+  resizePrompt();
+  scheduleDraftSave();
+  requestAnimationFrame(()=>input.focus());
+}
+async function openSkillsDialog(){
+  const dialog=$('#infoDialog'),title=$('#infoDialogTitle'),body=$('#infoDialogBody'),refreshBtn=$('#infoDialogRefresh');
+  if(!dialog)return;
+  infoDialogMode='skills';
+  title.textContent=t('Skills');
+  refreshBtn.hidden=false;
+  const load=async(force=false)=>{
+    const reqId=infoDialogRequestGate.next();
+    const isCurrent=()=>dialog.open&&infoDialogMode==='skills'&&infoDialogRequestGate.isCurrent(reqId);
+    const loading=document.createElement('div');loading.className='list-state';loading.textContent=t('Loading skills…');
+    body.replaceChildren(loading);
+    const items=await ensureSkillsCatalog({force});
+    if(!isCurrent())return;
+    const enabled=items.filter(s=>s.enabled!==false);
+    if(!enabled.length){
+      const empty=document.createElement('div');empty.className='list-state';
+      empty.textContent=skillsCatalog.error?`${t('Could not load skills')}: ${skillsCatalog.error}`:t('No skills available');
+      body.replaceChildren(empty);return;
+    }
+    const frag=document.createDocumentFragment();
+    for(const s of enabled){
+      const card=document.createElement('button');card.type='button';card.className='mcp-server-row info-selectable-row';
+      const head=document.createElement('div');head.className='mcp-server-head';
+      const name=document.createElement('span');name.className='mcp-server-name';name.setAttribute('data-i18n-ignore','');name.textContent=s.displayName||s.name;
+      const badge=document.createElement('span');badge.className='mcp-badge is-connected';badge.textContent=t(skillScopeLabel(s.scope,s.pluginId));
+      head.append(name,badge);
+      card.append(head);
+      if(s.description){
+        const meta=document.createElement('div');meta.className='mcp-server-meta';meta.setAttribute('data-i18n-ignore','');meta.textContent=s.description;
+        card.append(meta);
+      }
+      card.onclick=()=>{dialog.close();insertSkillIntoComposer(s)};
+      frag.append(card);
+    }
+    body.replaceChildren(frag);
+  };
+  refreshBtn.onclick=()=>void load(true);
+  if(!dialog.open)dialog.showModal();
+  await load(false);
+}
+async function openPluginsDialog(){
+  const dialog=$('#infoDialog'),title=$('#infoDialogTitle'),body=$('#infoDialogBody'),refreshBtn=$('#infoDialogRefresh');
+  if(!dialog)return;
+  infoDialogMode='plugins';
+  title.textContent=t('Plugins');
+  refreshBtn.hidden=false;
+  const load=async(force=false)=>{
+    const reqId=infoDialogRequestGate.next();
+    const isCurrent=()=>dialog.open&&infoDialogMode==='plugins'&&infoDialogRequestGate.isCurrent(reqId);
+    const loading=document.createElement('div');loading.className='list-state';loading.textContent=t('Loading plugins…');
+    body.replaceChildren(loading);
+    const catalog=await ensurePluginsCatalog({force});
+    if(!isCurrent())return;
+    if(!catalog.items.length&&!catalog.apps.length){
+      const empty=document.createElement('div');empty.className='list-state';
+      empty.textContent=catalog.error?`${t('Could not load plugins')}: ${catalog.error}`:t('No plugins or apps installed');
+      body.replaceChildren(empty);return;
+    }
+    const frag=document.createDocumentFragment();
+    for(const p of catalog.items){
+      const card=document.createElement('button');card.type='button';card.className='mcp-server-row info-selectable-row';
+      const head=document.createElement('div');head.className='mcp-server-head';
+      const name=document.createElement('span');name.className='mcp-server-name';name.setAttribute('data-i18n-ignore','');name.textContent=p.displayName||p.name;
+      const badge=document.createElement('span');badge.className=`mcp-badge ${p.enabled?'is-connected':'is-disabled'}`;badge.textContent=t(p.enabled?'Plugin':'Disabled');
+      head.append(name,badge);
+      card.append(head);
+      const meta=document.createElement('div');meta.className='mcp-server-meta';meta.setAttribute('data-i18n-ignore','');
+      meta.textContent=[p.version?`v${p.version}`:'',p.shortDescription||p.marketplace||''].filter(Boolean).join(' · ');
+      if(meta.textContent)card.append(meta);
+      if(p.enabled)card.onclick=()=>{dialog.close();insertNamedMentionIntoComposer({id:`plugin:${p.id}`,source:'plugin',pluginId:p.id,name:p.displayName||p.name,title:p.displayName||p.name,icon:'globe'})};
+      else card.disabled=true;
+      frag.append(card);
+    }
+    for(const a of catalog.apps){
+      const card=document.createElement('button');card.type='button';card.className='mcp-server-row info-selectable-row';
+      const head=document.createElement('div');head.className='mcp-server-head';
+      const name=document.createElement('span');name.className='mcp-server-name';name.setAttribute('data-i18n-ignore','');name.textContent=a.name;
+      const badge=document.createElement('span');badge.className=`mcp-badge ${a.callable?'is-connected':'is-notStarted'}`;badge.textContent=t(a.callable?'App':'Disabled');
+      head.append(name,badge);
+      card.append(head);
+      if(a.enabled)card.onclick=()=>{dialog.close();insertNamedMentionIntoComposer({id:`app:${a.id}`,source:'app',appId:a.id,name:a.name,title:a.name,icon:'globe'})};
+      else card.disabled=true;
+      frag.append(card);
+    }
+    body.replaceChildren(frag);
+  };
+  refreshBtn.onclick=()=>void load(true);
+  if(!dialog.open)dialog.showModal();
+  await load(false);
+}
+async function runReviewCommand(customInstructions=''){
+  if(!state.connected){toast(t('Connecting to Codex… Please wait.'));return}
+  if(!state.active?.id){toast(t('Start a conversation first'));return}
+  if(submittingPrompt){toast(t('Please wait for the current request to finish.'));return}
+  toast(t('Starting code review…'));
+  try{
+    if(state.active.canAcceptDirectInput!==true)await resumeActiveThread();
+    const target=customInstructions.trim()?{type:'custom',instructions:customInstructions.trim()}:{type:'uncommittedChanges'};
+    await rpc('review/start',{threadId:state.active.id,delivery:'inline',target});
+    toast(t('Code review started'));
+    scheduleActiveThreadSync(300);
+  }catch(error){
+    if(!error?.silentTransportSwitch)toast(`${t('Could not start review')}: ${error.message}`,5200);
+  }
+}
+async function setThreadGoalObjective(objective,targetThreadId=state.active?.id||''){
+  if(!state.connected){toast(t('Connecting to Codex… Please wait.'));return false}
+  if(!targetThreadId){toast(t('Start a conversation first'));return false}
+  const clean=String(objective||'').trim();
+  if(!clean){toast(t('Enter a goal first'));return false}
+  try{
+    await rpc('thread/goal/set',{threadId:targetThreadId,objective:clean,status:'active'});
+    toast(t('Goal updated'));
+    return true;
+  }catch(error){
+    if(!error?.silentTransportSwitch)toast(`${t('Could not update goal')}: ${error.message}`,5200);
+    return false;
+  }
+}
+async function openGoalDialog(){
+  const threadId=state.active?.id||'';
+  if(!threadId){toast(t('Start a conversation first'));return}
+  const dialog=$('#infoDialog'),title=$('#infoDialogTitle'),body=$('#infoDialogBody'),refreshBtn=$('#infoDialogRefresh');
+  if(!dialog)return;
+  infoDialogMode='goal';
+  title.textContent=t('Goal');
+  refreshBtn.hidden=false;
+  const load=async()=>{
+    const reqId=infoDialogRequestGate.next();
+    const isCurrent=()=>dialog.open&&infoDialogMode==='goal'&&infoDialogRequestGate.isCurrent(reqId)&&state.active?.id===threadId;
+    const loading=document.createElement('div');loading.className='list-state';loading.textContent=t('Loading goal…');
+    body.replaceChildren(loading);
+    let current=null;
+    try{
+      const res=await rpc('thread/goal/get',{threadId});
+      current=res?.goal||res||null;
+    }catch(error){
+      if(!isCurrent())return;
+      const errWrap=document.createElement('div');errWrap.className='list-state';
+      errWrap.textContent=error?.message?`${t('Could not load goal')}: ${error.message}`:t('Could not load goal');
+      const retry=document.createElement('button');retry.type='button';retry.className='folder-cancel';retry.textContent=t('Retry');
+      retry.onclick=()=>void load();
+      body.replaceChildren(errWrap,retry);
+      return;
+    }
+    if(!isCurrent())return;
+    const form=document.createElement('form');form.className='info-goal-form';
+    const label=document.createElement('label');label.className='sr-only';label.htmlFor='infoGoalInput';label.textContent=t('Goal');
+    const textarea=document.createElement('textarea');textarea.id='infoGoalInput';textarea.rows=3;textarea.maxLength=4000;
+    textarea.placeholder=t('Describe your goal, define measurable outcomes for best results');
+    textarea.value=typeof current?.objective==='string'?current.objective:'';
+    const actions=document.createElement('div');actions.className='info-goal-actions';
+    const clearBtn=document.createElement('button');clearBtn.type='button';clearBtn.className='folder-cancel';clearBtn.textContent=t('Clear goal');
+    clearBtn.hidden=!textarea.value;
+    clearBtn.onclick=async()=>{
+      clearBtn.disabled=true;
+      try{
+        await rpc('thread/goal/clear',{threadId});
+        if(!isCurrent())return;
+        toast(t('Goal cleared'));
+        textarea.value='';clearBtn.hidden=true;
+      }catch(error){
+        if(!error?.silentTransportSwitch)toast(`${t('Could not clear goal')}: ${error.message}`,5200);
+      }finally{if(clearBtn.isConnected)clearBtn.disabled=false}
+    };
+    const saveBtn=document.createElement('button');saveBtn.type='submit';saveBtn.className='folder-confirm';saveBtn.textContent=t('Save');
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      saveBtn.disabled=true;
+      const ok=await setThreadGoalObjective(textarea.value,threadId);
+      if(saveBtn.isConnected)saveBtn.disabled=false;
+      if(ok&&isCurrent())dialog.close();
+    };
+    actions.append(clearBtn,saveBtn);
+    form.append(label,textarea,actions);
+    body.replaceChildren(form);
+    requestAnimationFrame(()=>textarea.focus());
+  };
+  refreshBtn.onclick=()=>void load();
+  if(!dialog.open)dialog.showModal();
+  await load();
+}
+const DIRECT_SLASH_COMMANDS=new Set(slashCommandCatalog.filter(item=>item.id!=='init').map(item=>item.id));
+function executeSlashCommand(id,args='',{fromAutocomplete=false,match=null}={}){
+  if(id==='init'){
+    if(fromAutocomplete&&match)applyAutocompleteToken(match,'/init');
+    closeComposerAutocomplete();
+    requestAnimationFrame(()=>$('#prompt').focus());
+    return true;
+  }
+  if(id==='mention'){
+    const input=$('#prompt');
+    if(fromAutocomplete&&match){
+      const result=applyComposerSuggestion(input.value,match,'@');
+      const hasTrailingSpace=result.cursor>0&&result.text[result.cursor-1]===' ';
+      const cursor=hasTrailingSpace?result.cursor-1:result.cursor;
+      input.value=hasTrailingSpace?(result.text.slice(0,cursor)+result.text.slice(result.cursor)):result.text;
+      input.setSelectionRange(cursor,cursor);
+      resizePrompt();
+    }else if(input){
+      input.value='@';
+      input.setSelectionRange(1,1);
+      resizePrompt();
+    }
+    requestAnimationFrame(()=>{input?.focus();updateComposerAutocomplete()});
+    return true;
+  }
+  if(!fromAutocomplete&&['diff','review','compact','fork','rename','archive','goal'].includes(id)&&!state.active?.id){
+    toast(t('Start a conversation first'));
+    return false;
+  }
+  if(fromAutocomplete&&match)clearAutocompleteToken(match);
+  closeComposerAutocomplete();
+  if(id==='plan'){
+    setPlanMode(!state.planMode);
+    if(state.planMode)void ensureSkillsCatalog();
+    toast(t(state.planMode?'Plan mode enabled':'Plan mode disabled'));
+    requestAnimationFrame(()=>$('#prompt').focus());
+  }else if(id==='model'){
+    openModelMenu('models');
+  }else if(id==='reasoning'){
+    openModelMenu('main');
+  }else if(id==='permissions'){
+    openPermissionMenu();
+  }else if(id==='project'){
+    openFolderPicker();
+  }else if(id==='new'){
+    startNewTask();
+  }else if(id==='attach'){
+    $('#composerFileInput')?.click();
+  }else if(id==='skills'){
+    void openSkillsDialog();
+  }else if(id==='plugins'){
+    void openPluginsDialog();
+  }else if(id==='mcp'){
+    void openMcpDialog();
+  }else if(id==='diff'){
+    if(!state.active?.id)toast(t('Start a conversation first'));
+    else openReviewPanel(diffForTurn(activeTurnId())||state.activeReview);
+  }else if(id==='review'){
+    void runReviewCommand(args);
+  }else if(id==='compact'){
+    void runCompactCommand();
+  }else if(id==='fork'){
+    if(!state.active?.id)toast(t('Start a conversation first'));
+    else void forkThreadToNewChat(state.active);
+  }else if(id==='rename'){
+    if(!state.active?.id)toast(t('Start a conversation first'));
+    else openRenameDialog(state.active);
+  }else if(id==='archive'){
+    if(!state.active?.id)toast(t('Start a conversation first'));
+    else void setThreadArchived(state.active,true);
+  }else if(id==='goal'){
+    if(args)void setThreadGoalObjective(args,state.active?.id||'');
+    else void openGoalDialog();
+  }else if(id==='status'){
+    openStatusDialog();
+  }else if(id==='help'){
+    openSettings('keyboard-shortcuts');
+  }else{
+    return false;
+  }
+  return true;
+}
+function waitForSkillsWithTimeout(timeoutMs=1500){
+  let timer=null;
+  const limit=new Promise(r=>{timer=setTimeout(r,timeoutMs)});
+  return Promise.race([ensureSkillsCatalog(),limit]).finally(()=>{if(timer)clearTimeout(timer)});
+}
+function buildComposerTurnInput(rawText,mentions=[],{planMode=false}={}){
+  const cwdKey=normalizePathKey(currentComposerCwd());
+  const activeMentions=Array.isArray(mentions)?mentions.filter(m=>{
+    if(!m)return false;
+    const token=mentionTokenValue(m);
+    return !token||hasMentionTokenInText(rawText,token,m.trigger||'@');
+  }):[];
+  const contextLines=[];
+  const seenSkills=new Set();
+  const skillInputs=[];
+  let hasNonTextMeta=false;
+  for(const m of activeMentions){
+    if(m.source==='skill'&&m.name&&m.path){
+      hasNonTextMeta=true;
+      const key=m.path.toLowerCase();
+      if(!seenSkills.has(key)){seenSkills.add(key);skillInputs.push({type:'skill',name:m.name,path:m.path})}
+    }else if(m.source==='task'&&m.threadId){
+      contextLines.push(`[Referenced task: "${m.title}" (id: ${m.threadId})]`);
+    }else if(m.source==='agent'&&m.threadId){
+      contextLines.push(`[Tagged agent: "${m.title}" (id: ${m.threadId})]`);
+    }else if(m.source==='plugin'&&m.pluginId){
+      contextLines.push(`[Selected plugin: ${m.name||m.title} (${m.pluginId})]`);
+    }else if(m.source==='app'&&m.appId){
+      contextLines.push(`[Selected app: ${m.name||m.title} (${m.appId})]`);
+    }
+  }
+  let planFallbackText='';
+  if(planMode){
+    hasNonTextMeta=true;
+    const planSkill=skillsCatalog.cwd===cwdKey
+      ?skillsCatalog.items.find(s=>s.enabled!==false&&(s.name==='plan:plan'||s.name==='plan'))
+      :null;
+    if(planSkill?.path){
+      const key=planSkill.path.toLowerCase();
+      if(!seenSkills.has(key)){seenSkills.add(key);skillInputs.push({type:'skill',name:planSkill.name,path:planSkill.path})}
+    }else{
+      planFallbackText='[Plan mode: inspect carefully and present a clear step-by-step plan before making any code edits.]';
+    }
+  }
+  const fullText=contextLines.length?`${rawText}\n\n${contextLines.join('\n')}`:rawText;
+  const inputItems=[{type:'text',text:fullText},...skillInputs];
+  if(planFallbackText)inputItems.push({type:'text',text:planFallbackText});
+  return {displayText:fullText,claimText:textFromInput(inputItems),inputItems,hasNonTextMeta};
+}
+function selectComposerAutocomplete(index=autocompleteState.selected){
+  const item=autocompleteState.items[index],match=autocompleteState.match;
+  if(!item||!match)return;
+  const id=item.id;
+  if(item.source==='action'&&id==='choose-project'){
+    closeComposerAutocomplete();
+    openFolderPicker();
+    return;
+  }
+  if(item.source==='file'||item.source==='folder'){
+    applyAutocompleteToken(match,`@${item.path}`);
+    if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item,trigger:'@'});
+    renderContextTray();
+    closeComposerAutocomplete();
+    requestAnimationFrame(()=>$('#prompt').focus());
+    return;
+  }
+  if(item.source==='skill'){
+    const trigger=match.type==='skill'?'$':'@';
+    applyAutocompleteToken(match,`${trigger}${item.name}`);
+    if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item,trigger});
+    renderContextTray();
+    closeComposerAutocomplete();
+    requestAnimationFrame(()=>$('#prompt').focus());
+    return;
+  }
+  if(item.source==='task'||item.source==='agent'||item.source==='plugin'||item.source==='app'){
+    applyAutocompleteToken(match,`@${item.title}`);
+    if(!state.composerMentions.some(mention=>mention.id===item.id))state.composerMentions.push({...item,trigger:'@'});
+    renderContextTray();
+    closeComposerAutocomplete();
+    requestAnimationFrame(()=>$('#prompt').focus());
+    return;
+  }
+  executeSlashCommand(id,'',{fromAutocomplete:true,match});
+}
 function handlePromptInput(){resizePrompt();pruneRemovedMentions();updateComposerAutocomplete();scheduleDraftSave()}
 function handlePromptKeydown(event) {
   // Some browsers report an IME key as 229 at the composition boundary.
@@ -3971,6 +4832,7 @@ async function forkAndContinueLockedThread() {
     : originChanged();
   const chosenModel = state.selectedModel || ctx.model || undefined;
   const chosenEffort = state.modelHasEffortOptions && (state.selectedEffort || ctx.effort) ? (state.selectedEffort || ctx.effort) : undefined;
+  const wasPlanMode = state.planMode;
   const savedTurns = Array.isArray(state.active.turns) ? [...state.active.turns] : [];
   const savedTurnWindow = state.turnWindow ? { ...state.turnWindow } : null;
   const savedCwd = state.active.cwd || resolveHomePrefix($('#projectPath').textContent);
@@ -4022,10 +4884,15 @@ async function forkAndContinueLockedThread() {
     renderThreads();
     readingHistory = false;
     userScrolledUpOnOpen = false;
-    const optimistic = {id: 'local-' + Date.now(), type: 'userMessage', content: [{type: 'text', text}]};
+    if (wasPlanMode && !skillsCatalog.fetchedAt && state.connected) {
+      await waitForSkillsWithTimeout(1500);
+      if (postForkChanged()) return;
+    }
+    const built = buildComposerTurnInput(text, savedMentions, { planMode: wasPlanMode });
+    const optimistic = {id: 'local-' + Date.now(), type: 'userMessage', content: [{type: 'text', text: built.displayText}], claimText: built.claimText};
     optimisticId = optimistic.id;
     upsertItem(optimistic, 'optimistic');
-    const turnParams = {threadId: forked.id, input: [{type: 'text', text}], cwd: forked.cwd || savedCwd, ...permissionTurnPolicy(forked.cwd || savedCwd)};
+    const turnParams = {threadId: forked.id, input: built.inputItems, cwd: forked.cwd || savedCwd, ...permissionTurnPolicy(forked.cwd || savedCwd)};
     if (chosenModel) turnParams.model = chosenModel;
     if (chosenEffort) turnParams.effort = chosenEffort;
     await rpc('turn/start', turnParams);
@@ -4190,11 +5057,22 @@ async function submitPrompt(event){
     return;
   }
   if(!text)return;
+  if(!attachments.length){
+    const directSlash=findDirectSlashCommand(rawText);
+    if(directSlash&&DIRECT_SLASH_COMMANDS.has(directSlash.id)&&(!directSlash.args||directSlash.id==='goal'||directSlash.id==='review')){
+      if(executeSlashCommand(directSlash.id,directSlash.args)){
+        if(directSlash.id!=='mention'&&directSlash.id!=='new'){
+          input.value='';state.composerMentions=[];renderContextTray();resizePrompt();
+          clearComposerDraft(originThreadId);
+        }
+      }
+      return;
+    }
+  }
   submittingPrompt=true;
   readingHistory=false;
-  const mentions=state.composerMentions;
+  const mentions=[...state.composerMentions];
   const wasPlanMode=state.planMode;
-  input.value='';state.composerMentions=[];state.composerAttachments=[];renderContextTray();resizePrompt();
   const restoreInput=()=>{
     if(originChanged())return;
     if(!input.value.trim()&&!state.composerAttachments.length){input.value=rawText;state.composerMentions=mentions;state.composerAttachments=attachments;renderContextTray();resizePrompt()}
@@ -4203,12 +5081,23 @@ async function submitPrompt(event){
   let optimisticId=null;
   const chosenModel=state.selectedModel||undefined;
   const chosenEffort=state.modelHasEffortOptions&&state.selectedEffort?state.selectedEffort:undefined;
+  let clearedInput=false;
+  let built=null;
+  let sendText=text;
   try{
+    if(wasPlanMode&&!skillsCatalog.fetchedAt&&state.connected){
+      await waitForSkillsWithTimeout(1500);
+      if(originChanged())return;
+    }
+    built=buildComposerTurnInput(text,mentions,{planMode:wasPlanMode});
+    sendText=built.displayText;
+    input.value='';state.composerMentions=[];state.composerAttachments=[];renderContextTray();resizePrompt();
+    clearedInput=true;
     if(turnId&&state.active){
       let resumed=false;
       const steer=async(id,forceResume=false)=>{
         if(forceResume||state.active?.canAcceptDirectInput!==true){await resumeActiveThread();resumed=true;if(originChanged())throw createBridgeError('Turn recovery superseded by navigation',NO_ACTIVE_TURN)}
-        await rpc('turn/steer',{threadId:originThreadId,expectedTurnId:id,input:[{type:'text',text}]});
+        await rpc('turn/steer',{threadId:originThreadId,expectedTurnId:id,input:built.inputItems});
         clearComposerDraft(originThreadId);
         if(!originChanged()){hideThreadLockBanner();scheduleActiveThreadSync(0)}
       };
@@ -4218,8 +5107,8 @@ async function submitPrompt(event){
         if(!resumed&&bridgeErrorCode(error)===THREAD_NOT_FOUND){try{await steer(turnId,true);return}catch(resumeError){failure=resumeError}}
         if(bridgeErrorCode(failure)!==NO_ACTIVE_TURN){
           if(bridgeErrorCode(failure)===THREAD_ACTIVE_WRITER&&originThreadId){
-            const qr=await tryQueueLockedThread({threadId:originThreadId,text,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
-            if(qr.queued)return;
+            const qr=await tryQueueLockedThread({threadId:originThreadId,text:sendText,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+            if(qr.queued){if(built.hasNonTextMeta)toast(t('Desktop queue only sends plain text; skill/plan metadata was skipped'),5200);return}
             restoreInput();
             showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
             if(!qr.errorShown&&!failure?.silentTransportSwitch)toast(t(threadInputErrorMessage(failure)),5200);
@@ -4236,8 +5125,8 @@ async function submitPrompt(event){
             if(originChanged())return;
             if(bridgeErrorCode(refreshError)!==NO_ACTIVE_TURN){
               if(bridgeErrorCode(refreshError)===THREAD_ACTIVE_WRITER&&originThreadId){
-                const qr=await tryQueueLockedThread({threadId:originThreadId,text,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
-                if(qr.queued)return;
+                const qr=await tryQueueLockedThread({threadId:originThreadId,text:sendText,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+                if(qr.queued){if(built.hasNonTextMeta)toast(t('Desktop queue only sends plain text; skill/plan metadata was skipped'),5200);return}
                 restoreInput();
                 showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
                 if(!qr.errorShown&&!refreshError?.silentTransportSwitch)toast(t(threadInputErrorMessage(refreshError)),5200);
@@ -4271,10 +5160,10 @@ async function submitPrompt(event){
       if(originChanged())return;
     }
     hideThreadLockBanner();
-    const optimistic={id:'local-'+Date.now(),type:'userMessage',content:[{type:'text',text}]};
+    const optimistic={id:'local-'+Date.now(),type:'userMessage',content:[{type:'text',text:sendText}],claimText:built.claimText};
     optimisticId=optimistic.id;
     upsertItem(optimistic,'optimistic');
-    const turnParams={threadId:state.active.id,input:[{type:'text',text}],cwd:state.active.cwd,...permissionTurnPolicy(state.active.cwd)};
+    const turnParams={threadId:state.active.id,input:built.inputItems,cwd:state.active.cwd,...permissionTurnPolicy(state.active.cwd)};
     if(chosenModel)turnParams.model=chosenModel;
     if(chosenEffort)turnParams.effort=chosenEffort;
     await rpc('turn/start',turnParams);
@@ -4287,10 +5176,10 @@ async function submitPrompt(event){
     }
   }catch(error){
     if(bridgeErrorCode(error)===THREAD_ACTIVE_WRITER&&originThreadId&&!originChanged()){
-      const qr=await tryQueueLockedThread({threadId:originThreadId,text,optimisticId,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
-      if(qr.queued)return;
+      const qr=await tryQueueLockedThread({threadId:originThreadId,text:sendText,optimisticId,originChanged,hasCustomModelChoice:Boolean(chosenModel&&state.active?.model&&chosenModel!==state.active.model)});
+      if(qr.queued){if(built?.hasNonTextMeta)toast(t('Desktop queue only sends plain text; skill/plan metadata was skipped'),5200);return}
       if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
-      restoreInput();
+      if(clearedInput)restoreInput();
       showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
       if(!qr.errorShown){
         if(error?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
@@ -4299,10 +5188,8 @@ async function submitPrompt(event){
       return;
     }else{
       if(optimisticId){state.items.get(optimisticId)?.remove();state.items.delete(optimisticId)}
-      restoreInput();
+      if(clearedInput)restoreInput();
     }
-    if(error?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
-    else toast(t(threadInputErrorMessage(error)),5200);
   }finally{
     submittingPrompt=false;
   }
@@ -5941,7 +6828,7 @@ addEventListener('keydown',e=>{
 });addEventListener('resize',()=>{syncOverlayPanelMode();syncMobileViewport();for(const terminalState of Object.values(terminalStates))requestAnimationFrame(()=>fitTerminal(terminalState))});
 window.visualViewport?.addEventListener('resize',syncMobileViewport);
 window.visualViewport?.addEventListener('scroll',syncMobileViewport);
-globalThis.__codexWebuiDebug={notify:onNotification,request:onServerRequest,state,threadListState,loadAllThreads,loadMoreThreads,reloadModels,browserState,navigateBrowser,renderChanges,renderAccount,renderHeader,refreshComposerPlaceholder,setProjectless,openImageViewer,openThread,loadInitial,startNewTask,openSettings,closeSettings,settingsRoutePage,selectedPermission,permissionThreadPolicy,permissionTurnPolicy,setPermissionMode,setPermissionProfiles,setPermissionVisibility,renderPermissionMenu,filterAppModels,renderModels,syncSelectedModelFromContext,syncTurnSnapshot,recordTurnReview,scrollOpenedThreadToBottom,openStatusDialog,openMcpDialog,openRenameDialog,openThreadActionSheet,retryTurnPrompt};
+globalThis.__codexWebuiDebug={notify:onNotification,request:onServerRequest,state,threadListState,loadAllThreads,loadMoreThreads,reloadModels,browserState,navigateBrowser,renderChanges,renderAccount,renderHeader,refreshComposerPlaceholder,setProjectless,openImageViewer,openThread,loadInitial,startNewTask,openSettings,closeSettings,settingsRoutePage,selectedPermission,permissionThreadPolicy,permissionTurnPolicy,setPermissionMode,setPermissionProfiles,setPermissionVisibility,renderPermissionMenu,filterAppModels,renderModels,syncSelectedModelFromContext,syncTurnSnapshot,recordTurnReview,scrollOpenedThreadToBottom,openStatusDialog,openMcpDialog,openSkillsDialog,openPluginsDialog,openGoalDialog,runReviewCommand,executeSlashCommand,ensureSkillsCatalog,ensurePluginsCatalog,openRenameDialog,openThreadActionSheet,retryTurnPrompt};
 function boot(){
   applyThemePreference(getThemePreference());
   applyCodeWrapPreference(isCodeWrapEnabled());

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_TURN_PAGE_SIZE, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, createTurnWindow, filterAppModels, filterModelsByQuery, getComposerAutocomplete, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState, selectModelState } from "../public/ui-core.js";
+import { DEFAULT_TURN_PAGE_SIZE, THREAD_LIST_PAGE_SIZE, applyComposerSuggestion, createLatestRequestGate, createTurnWindow, filterAppModels, filterModelsByQuery, findDirectSlashCommand, getComposerAutocomplete, hasMentionTokenInText, isUnsupportedParamError, mergeThreadLists, modelProviderOf, normalizeModelDisplay, normalizePathKey, pathBasename, removeMentionFromText, resolveComposerPlaceholder, resolveEffectiveModelState, selectModelState } from "../public/ui-core.js";
 
 describe("conversation turn window", () => {
   test("uses a small default page for fast first paint", () => {
@@ -80,16 +80,29 @@ describe("composer placeholder", () => {
 });
 
 describe("composer autocomplete", () => {
-  test("recognizes slash commands only in the leading composer token", () => {
+  test("recognizes slash commands only on the first line", () => {
     expect(getComposerAutocomplete("/pla", 4)).toEqual({ type: "slash", query: "pla", start: 0, end: 4 });
     expect(getComposerAutocomplete("  /model", 8)).toEqual({ type: "slash", query: "model", start: 2, end: 8 });
+    expect(getComposerAutocomplete("line1\n/plan", 11)).toBeNull();
     expect(getComposerAutocomplete("explain /plan", 13)).toBeNull();
   });
 
-  test("recognizes an at mention at the cursor and replaces only that token", () => {
+  test("recognizes @ mentions after spaces or CJK text and ignores emails or paths", () => {
     const match = getComposerAutocomplete("review @pack next", 12);
     expect(match).toEqual({ type: "mention", query: "pack", start: 7, end: 12 });
     expect(applyComposerSuggestion("review @pack next", match!, "@package.json")).toEqual({ text: "review @package.json next", cursor: 20 });
+    expect(getComposerAutocomplete("看看@pack", 7)).toEqual({ type: "mention", query: "pack", start: 2, end: 7 });
+    expect(getComposerAutocomplete("mail@example.com", 16)).toBeNull();
+    expect(getComposerAutocomplete("foo/@bar", 8)).toBeNull();
+    expect(getComposerAutocomplete("C:\\foo\\$bar", 11)).toBeNull();
+  });
+
+  test("recognizes $ skill triggers, ignores prices, and parses direct slash commands", () => {
+    expect(getComposerAutocomplete("用$doc", 5)).toEqual({ type: "skill", query: "doc", start: 1, end: 5 });
+    expect(getComposerAutocomplete("cost $100", 9)).toBeNull();
+    expect(findDirectSlashCommand("/status")).toEqual({ id: "status", args: "" });
+    expect(findDirectSlashCommand("/goal Ship phase 1")).toEqual({ id: "goal", args: "Ship phase 1" });
+    expect(findDirectSlashCommand("/a\nb")).toBeNull();
   });
 
   test("adds a trailing space when completing at the end", () => {
@@ -215,9 +228,21 @@ describe("model display, sync, and composer mentions", () => {
     expect(filterModelsByQuery(catalog, "5.6").map(m => m.model)).toEqual(["openai/gpt-5.6-sol"]);
   });
 
-  test("removes mention tokens cleanly when chips are dismissed", () => {
+  test("removes mention and skill tokens cleanly without prefix collisions or skipped duplicates", () => {
     expect(removeMentionFromText("review @package.json please", "package.json")).toBe("review please");
     expect(removeMentionFromText("@src/a.ts check this", "src/a.ts")).toBe("check this");
     expect(removeMentionFromText("line1\n@src/a.ts\nline2", "src/a.ts")).toBe("line1\nline2");
+    expect(removeMentionFromText("@a\n\nb", "a", "@")).toBe("b");
+    expect(removeMentionFromText("x @a @a @a y", "a", "@")).toBe("x y");
+    expect(removeMentionFromText("看看@package.json好吗", "package.json")).toBe("看看好吗");
+    expect(removeMentionFromText("用$documents:documents帮我", "documents:documents", "$")).toBe("用帮我");
+    expect(hasMentionTokenInText("看看@package.json", "package.json", "@")).toBe(true);
+    expect(hasMentionTokenInText("用$documents:documents", "documents:documents", "$")).toBe(true);
+    expect(hasMentionTokenInText("check @README.md", "README", "@")).toBe(false);
+    expect(hasMentionTokenInText("use $documents:documents", "documents", "$")).toBe(false);
+    expect(hasMentionTokenInText("see @foo.bar:12", "foo.bar", "@")).toBe(false);
+    expect(hasMentionTokenInText("@foo+bar", "foo", "@")).toBe(false);
+    expect(removeMentionFromText("check @README.md", "README", "@")).toBe("check @README.md");
+    expect(removeMentionFromText("use $documents:documents", "documents", "$")).toBe("use $documents:documents");
   });
 });

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { searchWorkspaceFiles } from "../file-search.js";
+import { isSafeSearchRelativePath, searchWorkspaceFiles } from "../file-search.js";
 
 const roots: string[] = [];
 afterEach(async () => { while (roots.length) await rm(roots.pop()!, { recursive: true, force: true }); });
@@ -42,5 +42,25 @@ describe("workspace file mention search", () => {
     await symlink(outside, join(root, "external"));
     const paths = (await searchWorkspaceFiles(root, "package", { allowedRoots: [root] })).map(item => item.path);
     expect(paths).not.toContain("external/package-secret.txt");
+  });
+
+  test("supports optional empty-query project file listing and rejects unsafe relative paths", async () => {
+    const root = await fixture();
+    expect(await searchWorkspaceFiles(root, "", { allowedRoots: [root], allowTempRoots: [tmpdir()] })).toEqual([]);
+    const emptyItems = await searchWorkspaceFiles(root, "", { allowedRoots: [root], allowTempRoots: [tmpdir()], includeEmpty: true });
+    expect(emptyItems.map(item => item.path)).toContain("package.json");
+    expect(emptyItems.map(item => item.path)).not.toContain(".git");
+    expect(emptyItems.map(item => item.path)).not.toContain("node_modules");
+    expect(isSafeSearchRelativePath(".git/objects/pack/foo.idx")).toBe(false);
+    expect(isSafeSearchRelativePath("NODE_MODULES/a.js")).toBe(false);
+    expect(isSafeSearchRelativePath("DIST/bundle.js")).toBe(false);
+    expect(isSafeSearchRelativePath(".git /config")).toBe(false);
+    expect(isSafeSearchRelativePath("../secret.txt")).toBe(false);
+    expect(isSafeSearchRelativePath("..\\secret.txt")).toBe(false);
+    expect(isSafeSearchRelativePath("/etc/passwd")).toBe(false);
+    expect(isSafeSearchRelativePath("C:\\Windows\\win.ini")).toBe(false);
+    expect(isSafeSearchRelativePath(".vscode", { isDirectory: true })).toBe(false);
+    expect(isSafeSearchRelativePath("src/app.js")).toBe(true);
+    expect(isSafeSearchRelativePath("src/.env")).toBe(false);
   });
 });

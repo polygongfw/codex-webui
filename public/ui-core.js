@@ -173,17 +173,46 @@ export function filterModelsByQuery(models = [], query = "") {
   });
 }
 
-export function removeMentionFromText(text = "", tokenValue = "") {
+function escapeRegExp(value = "") {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const MENTION_TRAIL_BOUNDARY = "(?=$|[^A-Za-z0-9_./:+-]|[.,;:!?)]+(?=$|\\s|\\r?\\n|[^A-Za-z0-9_./:+-]))";
+
+export function hasMentionTokenInText(text = "", tokenValue = "", trigger = "@") {
+  const source = String(text || "");
+  const needle = String(tokenValue || "").trim();
+  if (!source || !needle) return false;
+  const sigil = escapeRegExp(trigger === "$" ? "$" : "@");
+  const escaped = escapeRegExp(needle);
+  return new RegExp(`(?<=^|[^A-Za-z0-9._+-])${sigil}${escaped}${MENTION_TRAIL_BOUNDARY}`).test(source);
+}
+
+export function removeMentionFromText(text = "", tokenValue = "", trigger = "@") {
   const source = String(text || "");
   const needle = String(tokenValue || "").trim();
   if (!source || !needle) return source;
-  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const soloLine = new RegExp(`(?:^|\\r?\\n)[ \\t]*@${escaped}[ \\t]*(?=\\r?\\n|$)`, "g");
-  const inline = new RegExp(`([ \\t]*)@${escaped}(?=[ \\t]|[.,;:!?)]|$)([ \\t]*)`, "g");
-  return source
-    .replace(soloLine, "")
-    .replace(inline, (_match, before, after) => (before && after ? " " : ""))
-    .replace(/^\r?\n/, "");
+  const sigil = escapeRegExp(trigger === "$" ? "$" : "@");
+  const escaped = escapeRegExp(needle);
+  const soloLine = new RegExp(`(?:^|\\r?\\n)[ \\t]*${sigil}${escaped}[ \\t]*(?=\\r?\\n|$)`, "g");
+  const single = new RegExp(`(?<=^|[^A-Za-z0-9._+-])${sigil}${escaped}${MENTION_TRAIL_BOUNDARY}`);
+  let next = source.replace(soloLine, "");
+  next = next.replace(/^(?:\r?\n)+/, "");
+  for (let guard = 0; guard < 200; guard += 1) {
+    const match = single.exec(next);
+    if (!match) break;
+    let start = match.index;
+    let end = start + match[0].length;
+    let leftWs = start;
+    while (leftWs > 0 && (next[leftWs - 1] === " " || next[leftWs - 1] === "\t")) leftWs -= 1;
+    let rightWs = end;
+    while (rightWs < next.length && (next[rightWs] === " " || next[rightWs] === "\t")) rightWs += 1;
+    const atLineStart = leftWs === 0 || next[leftWs - 1] === "\n" || next[leftWs - 1] === "\r";
+    const atLineEnd = rightWs === next.length || next[rightWs] === "\n" || next[rightWs] === "\r";
+    const replacement = (leftWs < start && rightWs > end && !atLineStart && !atLineEnd) ? " " : "";
+    next = next.slice(0, leftWs) + replacement + next.slice(rightWs);
+  }
+  return next.replace(/^(?:\r?\n)+/, "");
 }
 
 export function resolveComposerPlaceholder({
@@ -222,13 +251,24 @@ export function getComposerAutocomplete(text, cursor = text.length) {
   const before = value.slice(0, end);
   const slash = before.match(/^\s*\/([^\s/]*)$/);
   if (slash) {
-    const start = before.indexOf("/");
+    const start = before.lastIndexOf("/");
     return { type: "slash", query: slash[1], start, end };
   }
-  const mention = before.match(/(?:^|\s)@([^\s@]*)$/);
-  if (!mention) return null;
-  const start = before.lastIndexOf("@");
-  return { type: "mention", query: mention[1], start, end };
+  const token = before.match(/(?:^|[^A-Za-z0-9._+/\\-])([@$])([^\s@$]*)$/);
+  if (!token) return null;
+  const sigil = token[1];
+  const query = token[2];
+  if (sigil === "$" && /^\d+(?:\.\d+)?$/.test(query)) return null;
+  const start = before.lastIndexOf(sigil);
+  return { type: sigil === "$" ? "skill" : "mention", query, start, end };
+}
+
+export function findDirectSlashCommand(text = "") {
+  const trimmed = String(text || "").trim();
+  if (!trimmed.startsWith("/") || trimmed.includes("\n")) return null;
+  const match = trimmed.match(/^\/([a-z][a-z0-9-]*)(?:\s+([\s\S]+))?$/i);
+  if (!match) return null;
+  return { id: match[1].toLowerCase(), args: (match[2] || "").trim() };
 }
 
 export function applyComposerSuggestion(text, match, replacement) {

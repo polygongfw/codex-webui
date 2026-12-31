@@ -475,7 +475,11 @@ details[open]>summary .files-tree-chevron{transform:rotate(90deg)}
 .autocomplete-item>.icon-slot{width:17px;height:17px;min-width:17px;margin-top:2px;color:var(--app-text-secondary)}
 .autocomplete-item>.icon-slot>svg{width:16px;height:16px}
 .autocomplete-copy{min-width:0;display:flex;flex:1;flex-direction:column;gap:1px}
-.autocomplete-title{font-size:13px;line-height:18px;font-weight:500}
+.autocomplete-title{min-width:0;flex:0 1 auto;overflow:hidden;font-size:13px;line-height:18px;font-weight:500;text-overflow:ellipsis;white-space:nowrap}
+.autocomplete-head{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
+.autocomplete-badge{flex:0 0 auto;max-width:45%;overflow:hidden;padding:1px 6px;border-radius:999px;font-size:10.5px;line-height:15px;font-weight:500;color:var(--app-text-tertiary);border:1px solid color-mix(in srgb,var(--app-border-default) 85%,transparent);background:color-mix(in srgb,var(--app-fog) 55%,transparent);text-overflow:ellipsis;white-space:nowrap}
+.autocomplete-group-label{padding:6px 8px 3px;font-size:11px;line-height:14px;font-weight:600;color:var(--app-text-tertiary);letter-spacing:.01em}
+.autocomplete-hint{padding:4px 8px 2px;font-size:11.5px;line-height:16px;color:var(--app-text-tertiary)}
 .autocomplete-description{overflow:hidden;color:var(--app-text-tertiary);font-size:12px;line-height:17px;text-overflow:ellipsis;white-space:nowrap}
 .autocomplete-empty{padding:12px 10px;color:var(--app-text-tertiary);font-size:12px}
 .composer textarea{min-height:70px;padding:15px 14px 9px;background:transparent;font-size:14px;line-height:20px}
@@ -1105,6 +1109,16 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 .mcp-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font:500 11px/1.3 var(--ui);white-space:nowrap;border:1px solid var(--app-border-default);color:var(--app-text-secondary)}
 .mcp-badge.is-connected{color:var(--app-success);border-color:color-mix(in srgb,var(--app-success) 38%,transparent)}
 .mcp-badge.is-failed,.mcp-badge.is-authenticationRequired{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 38%,transparent)}
+.info-selectable-row{width:100%;text-align:left;cursor:pointer;transition:background-color .14s ease,border-color .14s ease}
+@media(hover:hover) and (pointer:fine){
+  .info-selectable-row:hover:not(:disabled){background:var(--app-hover);border-color:var(--border-strong,color-mix(in srgb,var(--app-text) 20%,var(--app-border-default)))}
+}
+.info-selectable-row:active:not(:disabled){background:var(--app-hover)}
+.info-selectable-row:disabled{opacity:.55;cursor:default}
+.info-goal-form{display:flex;flex-direction:column;gap:12px}
+.info-goal-form textarea{width:100%;min-height:84px;padding:10px 12px;border:1px solid var(--app-border-default);border-radius:10px;background:var(--app-input);color:var(--app-text);font:13.5px/1.45 var(--ui);resize:vertical}
+.info-goal-form textarea:focus-visible{outline:2px solid color-mix(in srgb,var(--app-link) 70%,transparent);outline-offset:1px;border-color:var(--app-link)}
+.info-goal-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
 .rename-dialog-card{display:flex;flex-direction:column;gap:14px;padding:18px}
 .rename-dialog-card h1{margin:0;font:600 15px/1.3 var(--ui);color:var(--app-text)}
 .rename-dialog-card input{width:100%;height:40px;padding:0 12px;border:1px solid var(--app-border-default);border-radius:10px;background:var(--app-input);color:var(--app-text);font:14px/1.4 var(--ui)}
@@ -1322,7 +1336,7 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 .mobile-device .action-sheet-dialog[open]{margin:auto 0 0;width:100%;max-width:100%;border-radius:20px 20px 0 0;border-bottom:0;border-left:0;border-right:0}
 .mobile-device .action-sheet-handle{display:block}
 .mobile-device .user-message-images{max-width:88%}
-.mobile-device .rename-dialog-card input,.mobile-device .request-field-input,.mobile-device .request-field-select{font-size:16px}
+.mobile-device .rename-dialog-card input,.mobile-device .info-goal-form textarea,.mobile-device .request-field-input,.mobile-device .request-field-select{font-size:16px}
 .mobile-device .turn-outcome-retry{margin-left:auto;min-height:34px;padding:0 12px;font-size:12.5px}
 .mobile-device .sidebar-project-more{padding:4px 8px 6px 28px;gap:6px}
 .mobile-device .sidebar-project-more-btn,.mobile-device .sidebar-project-all-btn{min-height:36px;padding:6px 10px;font-size:13px}
@@ -1411,7 +1425,8 @@ dialog::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0
 
 /* Touch press feedback & no sticky hover backgrounds */
 @media(hover:none),(pointer:coarse){
-  .icon-button:hover,.sidebar-row:hover,.sidebar-project-row:hover,.sidebar-section-row:hover,.thread-item:hover,.sidebar-recent-item:hover,.account-button:hover,.account-menu-row:hover,.composer-circle-button:hover,.composer-text-button:hover,.model-trigger:hover,.model-effort-row:hover,.model-submenu-button:hover,.model-option:hover,.model-menu-refresh:hover,.model-menu-back:hover,.model-menu-inline-btn:hover,.permission-option:hover,.load-older:hover,.thread-lock-dismiss:hover,.approval-actions button:hover:not(:disabled),.approval-menu button:hover,.approval-review-link:hover,.sidebar-toolbar-button:hover,.sidebar-help-button:hover,.sidebar-search-close:hover,.side-panel-tab:hover,.side-panel-launcher-action:hover,.review-file-head:hover,.files-tree-row:hover,.side-task-card:hover,.settings-nav-scroll button:hover,.folder-item:hover,.code-copy-button:hover{background:transparent}
+  .icon-button:hover,.sidebar-row:hover,.sidebar-project-row:hover,.sidebar-section-row:hover,.thread-item:hover,.sidebar-recent-item:hover,.account-button:hover,.account-menu-row:hover,.composer-circle-button:hover,.composer-text-button:hover,.model-trigger:hover,.model-effort-row:hover,.model-submenu-button:hover,.model-option:hover,.model-menu-refresh:hover,.model-menu-back:hover,.model-menu-inline-btn:hover,.permission-option:hover,.load-older:hover,.thread-lock-dismiss:hover,.approval-actions button:hover:not(:disabled),.approval-menu button:hover,.approval-review-link:hover,.sidebar-toolbar-button:hover,.sidebar-help-button:hover,.sidebar-search-close:hover,.side-panel-tab:hover,.side-panel-launcher-action:hover,.review-file-head:hover,.files-tree-row:hover,.side-task-card:hover,.settings-nav-scroll button:hover,.folder-item:hover,.code-copy-button:hover,.autocomplete-item:hover{background:transparent}
+  .info-selectable-row:hover:not(:disabled){background:color-mix(in srgb,var(--app-fog) 45%,var(--app-main));border-color:var(--app-border-default)}
   .thread-lock-fork:hover:not(:disabled){opacity:1}
   .thread-item:hover .thread-delete,.thread-item:hover .thread-pin,.sidebar-recent-item:hover .thread-delete,.sidebar-recent-item:hover .thread-pin{opacity:0}
   .thread-item.pinned .thread-pin,.thread-item.active .thread-pin,.thread-item.active .thread-delete,.thread-item:focus-within .thread-pin,.thread-item:focus-within .thread-delete,.sidebar-recent-item.pinned .thread-pin,.sidebar-recent-item.active .thread-pin,.sidebar-recent-item.active .thread-delete,.sidebar-recent-item:focus-within .thread-pin,.sidebar-recent-item:focus-within .thread-delete{opacity:.68}

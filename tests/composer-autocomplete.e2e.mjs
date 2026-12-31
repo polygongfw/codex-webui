@@ -42,15 +42,15 @@ await page.locator('#prompt').fill('@package');
 await page.waitForFunction(()=>[...document.querySelectorAll('#composerAutocomplete [data-autocomplete-id]')].some(node=>node.dataset.autocompleteId==='file:package.json'));
 await page.screenshot({path:artifact('composer-mention-menu.png'),fullPage:false});
 const mentionResults=await page.evaluate(()=>{const menu=document.querySelector('#composerAutocomplete'),rect=menu.getBoundingClientRect();return{items:[...menu.querySelectorAll('[data-autocomplete-id]')].map(node=>({id:node.dataset.autocompleteId,title:node.querySelector('.autocomplete-title')?.textContent?.trim(),description:node.querySelector('.autocomplete-description')?.textContent?.trim()})),onscreen:rect.top>=46,topmost:Boolean(document.elementFromPoint(rect.left+12,rect.top+12)?.closest('#composerAutocomplete'))}});
-await page.keyboard.press('Enter');
+await page.locator('#composerAutocomplete [data-autocomplete-id="file:package.json"]').click();
 const mentionSelected=await page.evaluate(()=>({value:document.querySelector('#prompt').value,menuHidden:document.querySelector('#composerAutocomplete').hidden,trayHidden:document.querySelector('#composerContextTray').hidden,chips:[...document.querySelectorAll('#composerContextTray .composer-context-chip')].map(node=>node.textContent.trim())}));
 await page.click('#newTask');
 const reset=await page.evaluate(()=>({value:document.querySelector('#prompt').value,trayHidden:document.querySelector('#composerContextTray').hidden,chips:document.querySelectorAll('#composerContextTray .composer-context-chip').length}));
-const mobile=await browser.newPage({viewport:{width:360,height:780},colorScheme:'dark'});
+const mobile=await browser.newPage({viewport:{width:360,height:780},hasTouch:true,isMobile:true,colorScheme:'dark'});
 await mobile.goto(process.env.CODEX_WEBUI_TEST_URL||'http://127.0.0.1:8899',{waitUntil:'networkidle'});
 await mobile.locator('#prompt').fill('/');
 await mobile.waitForSelector('#composerAutocomplete:not([hidden])');
-const mobileLayout=await mobile.evaluate(()=>{const menu=document.querySelector('#composerAutocomplete').getBoundingClientRect(),composer=document.querySelector('.composer').getBoundingClientRect();return{left:menu.left,right:menu.right,top:menu.top,bottom:menu.bottom,composerTop:composer.top,scrollWidth:document.documentElement.scrollWidth,innerWidth}});
+const mobileLayout=await mobile.evaluate(()=>{const menu=document.querySelector('#composerAutocomplete'),rect=menu.getBoundingClientRect(),composer=document.querySelector('.composer').getBoundingClientRect();return{left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,composerTop:composer.top,menuOverflow:menu.scrollWidth>menu.clientWidth+1,scrollWidth:document.documentElement.scrollWidth,innerWidth}});
 await mobile.close();
 console.log(JSON.stringify({slash,filtered,plan,modelCommand,mentionEmpty,mentionResults,mentionSelected,reset,mobileLayout,errors},null,2));
 await browser.close();
@@ -60,7 +60,7 @@ if(errors.length
   ||slash.type!=='slash'
   ||slash.label!=='Slash command menu'
   ||!slash.above||!slash.onscreen||!slash.topmost
-  ||!['model','plan','project','reasoning','init','mcp'].every(id=>ids.includes(id))
+  ||!['model','plan','permissions','project','reasoning','new','mention','attach','skills','plugins','init','mcp','status','help'].every(id=>ids.includes(id))
   ||slash.items.some(item=>!item.title||!item.description)
   ||filtered.length!==1||!/Plan mode/i.test(filtered[0])
   ||!plan.active
@@ -70,7 +70,7 @@ if(errors.length
   ||plan.approval!=='Plan mode'
   ||!modelCommand.autocompleteHidden
   ||!modelCommand.modelOpen
-  ||modelCommand.modelTitle!=='Reasoning'
+  ||modelCommand.modelTitle!=='Model'
   ||mentionEmpty.type!=='mention'
   ||mentionEmpty.label!=='Mention menu'
   ||!/Type to search for files/i.test(mentionEmpty.text)
@@ -85,4 +85,5 @@ if(errors.length
   ||reset.chips!==0
   ||mobileLayout.left<0||mobileLayout.right>mobileLayout.innerWidth
   ||mobileLayout.top<46||mobileLayout.bottom>mobileLayout.composerTop
+  ||mobileLayout.menuOverflow
   ||mobileLayout.scrollWidth>mobileLayout.innerWidth)process.exit(1);
