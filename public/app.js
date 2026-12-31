@@ -2170,19 +2170,22 @@ function finishConversationRead() {
 }
 function prepareThread(summary, { preservePromptIfChangedFrom = null } = {}) {
   const prevId=state.active?.id;
-  beginComposerDraft();
+  const input=$('#prompt');
+  const isSwitch=summary?.id!==prevId;
+  const typedDuringLoad=isSwitch&&preservePromptIfChangedFrom!==null&&Boolean(input)&&input.value!==preservePromptIfChangedFrom;
+  if(!typedDuringLoad)beginComposerDraft();
   setActiveTurnId('');
   state.active=summary;
   state.modelDirtyForThread=false;
-  state.composerMentions=[];
-  if(summary?.id!==prevId){
-    const input=$('#prompt');
-    const typedDuringLoad=preservePromptIfChangedFrom!==null&&Boolean(input)&&input.value!==preservePromptIfChangedFrom;
+  if(!typedDuringLoad)state.composerMentions=[];
+  if(isSwitch){
     if(!typedDuringLoad){
       state.composerAttachments=[];
       if(input)input.value='';
       restoreComposerDraft(summary?.id);
       if(!input?.value.trim())restoreComposerAttachments(summary?.id);
+    }else{
+      scheduleDraftSave();
     }
     conversationView='chat';
     traceFilter='all';
