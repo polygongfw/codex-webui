@@ -1196,7 +1196,8 @@ async function dispatchBrowserMessage(message: any, { isProxied = false } = {}) 
       } else if (message.method === "threadSection/update") {
         const sectionId = typeof params.sectionId === "string" ? params.sectionId.trim() : "";
         if (!sectionId || sectionId.length > 256 || /[\u0000-\u001f\u007f]/.test(sectionId)) throw new Error("Invalid section id");
-        const cleanSection = Array.from(String(params.name ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 60).join("");
+        if (typeof params.name !== "string") throw new Error("Invalid section name");
+        const cleanSection = Array.from(params.name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()).slice(0, 60).join("");
         if (!cleanSection) throw new Error("Invalid section name");
         params = { sectionId, name: cleanSection };
       } else if (message.method === "threadSection/delete") {
@@ -2137,11 +2138,26 @@ const server = createServer(async (req, res) => {
       const safeAsciiName = file.filename.replace(/[^\x20-\x7e]|["\\]/g, "_").trim() || "download";
       const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
       const rangeMatch = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
-      if (rangeMatch && file.size > 0) {
+      if (rangeMatch) {
+        if (file.size === 0) {
+          res.writeHead(416, {
+            ...SECURITY_HEADERS,
+            "content-range": "bytes */0",
+            "cache-control": "no-store",
+            "cross-origin-resource-policy": "same-origin",
+          });
+          res.end();
+          return;
+        }
         const start = rangeMatch[1] ? Number(rangeMatch[1]) : Math.max(0, file.size - Number(rangeMatch[2] || 0));
         const end = rangeMatch[1] && rangeMatch[2] ? Math.min(file.size - 1, Number(rangeMatch[2])) : file.size - 1;
         if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= file.size) {
-          res.writeHead(416, { ...SECURITY_HEADERS, "content-range": `bytes */${file.size}` });
+          res.writeHead(416, {
+            ...SECURITY_HEADERS,
+            "content-range": `bytes */${file.size}`,
+            "cache-control": "no-store",
+            "cross-origin-resource-policy": "same-origin",
+          });
           res.end();
           return;
         }

@@ -1861,10 +1861,11 @@ function buildThreadRow(thread,{variant='project'}={}){
   if(sectionBadge)row.append(spinner,name,sectionBadge,meta,pin,more,remove);
   else row.append(spinner,name,meta,pin,more,remove);
   syncThreadWorkingRow(row,thread.status);
-  let longPressFired=false,lastLongPressAt=0,startX=0,startY=0;
+  let longPressFired=false,longPressTouchActive=false,lastLongPressAt=0,startX=0,startY=0;
   row.addEventListener('touchstart',event=>{
     if(event.target.closest('button')||event.touches.length!==1)return;
     longPressFired=false;
+    longPressTouchActive=true;
     startX=event.touches[0].clientX;startY=event.touches[0].clientY;
     clearActiveLongPress();
     activeLongPressTimer=setTimeout(()=>{activeLongPressTimer=0;longPressFired=true;lastLongPressAt=Date.now();openThreadActionSheet(thread)},500);
@@ -1873,11 +1874,12 @@ function buildThreadRow(thread,{variant='project'}={}){
     if(!activeLongPressTimer||event.touches.length!==1)return;
     if(Math.hypot(event.touches[0].clientX-startX,event.touches[0].clientY-startY)>10)clearActiveLongPress();
   },{passive:true});
-  row.addEventListener('touchend',clearActiveLongPress,{passive:true});
-  row.addEventListener('touchcancel',clearActiveLongPress,{passive:true});
+  const endTouch=()=>{if(longPressFired)lastLongPressAt=Date.now();longPressTouchActive=false;clearActiveLongPress()};
+  row.addEventListener('touchend',endTouch,{passive:true});
+  row.addEventListener('touchcancel',endTouch,{passive:true});
   row.addEventListener('contextmenu',event=>{
     if(event.target.closest('input,textarea,button'))return;
-    if(activeLongPressTimer||Date.now()-lastLongPressAt<800){event.preventDefault();return}
+    if(activeLongPressTimer||longPressTouchActive||Date.now()-lastLongPressAt<800){event.preventDefault();return}
     event.preventDefault();
     openThreadActionSheet(thread);
   });
@@ -2166,7 +2168,7 @@ function finishConversationRead() {
   root.querySelector(':scope > [data-notice=pending]')?.remove();
   $('#threadReadHint').hidden=true;
 }
-function prepareThread(summary) {
+function prepareThread(summary, { preservePromptIfChangedFrom = null } = {}) {
   const prevId=state.active?.id;
   beginComposerDraft();
   setActiveTurnId('');
@@ -2174,11 +2176,14 @@ function prepareThread(summary) {
   state.modelDirtyForThread=false;
   state.composerMentions=[];
   if(summary?.id!==prevId){
-    state.composerAttachments=[];
     const input=$('#prompt');
-    if(input)input.value='';
-    restoreComposerDraft(summary?.id);
-    if(!input?.value.trim())restoreComposerAttachments(summary?.id);
+    const typedDuringLoad=preservePromptIfChangedFrom!==null&&Boolean(input)&&input.value!==preservePromptIfChangedFrom;
+    if(!typedDuringLoad){
+      state.composerAttachments=[];
+      if(input)input.value='';
+      restoreComposerDraft(summary?.id);
+      if(!input?.value.trim())restoreComposerAttachments(summary?.id);
+    }
     conversationView='chat';
     traceFilter='all';
   }
@@ -2415,6 +2420,7 @@ async function openThread(id,fallbackSummary=null){
   const deferred=Boolean(fallbackSummary&&!listedSummary),provisional=Boolean(!deferred&&summary);
   userScrolledUpOnOpen=false;userScrollIntent=false;
   const root=$('#conversation');
+  const promptBeforeOpen=$('#prompt')?.value??'';
   if(!deferred){
     resetActiveThreadSync();
     rememberActiveThread(id);
@@ -2438,7 +2444,7 @@ async function openThread(id,fallbackSummary=null){
       thread.projectId=latest.projectId;
     }
     resetActiveThreadSync();
-    if(!provisional)prepareThread(thread);
+    if(!provisional)prepareThread(thread,{preservePromptIfChangedFrom:promptBeforeOpen});
     const preserveLocalModel=provisional&&state.modelDirtyForThread;
     const localModel=state.active?.model,localEffort=state.active?.reasoningEffort;
     state.active=thread;
@@ -4408,7 +4414,16 @@ async function openMcpDialog(){
       }
       if(!servers.length){
         const empty=document.createElement('div');empty.className='list-state';empty.textContent=t('No MCP servers configured');
-        body.replaceChildren(empty);return;
+        const actions=document.createElement('div');actions.className='info-goal-actions';
+        const reloadBtn=document.createElement('button');reloadBtn.type='button';reloadBtn.className='folder-cancel';reloadBtn.textContent=t('Reload MCP');
+        reloadBtn.onclick=async()=>{
+          reloadBtn.disabled=true;
+          try{await rpc('config/mcpServer/reload',{});toast(t('MCP reloaded'));if(isCurrent())await load()}
+          catch(err){if(!err?.silentTransportSwitch)toast(`${t('Could not reload MCP')}: ${err.message}`,4500)}
+          finally{if(reloadBtn.isConnected)reloadBtn.disabled=false}
+        };
+        actions.append(reloadBtn);
+        body.replaceChildren(empty,actions);return;
       }
       const frag=document.createDocumentFragment();
       for(const s of servers){
@@ -4433,6 +4448,16 @@ async function openMcpDialog(){
         }
         frag.append(card);
       }
+      const actions=document.createElement('div');actions.className='info-goal-actions';
+      const reloadBtn=document.createElement('button');reloadBtn.type='button';reloadBtn.className='folder-cancel';reloadBtn.textContent=t('Reload MCP');
+      reloadBtn.onclick=async()=>{
+        reloadBtn.disabled=true;
+        try{await rpc('config/mcpServer/reload',{});toast(t('MCP reloaded'));if(isCurrent())await load()}
+        catch(err){if(!err?.silentTransportSwitch)toast(`${t('Could not reload MCP')}: ${err.message}`,4500)}
+        finally{if(reloadBtn.isConnected)reloadBtn.disabled=false}
+      };
+      actions.append(reloadBtn);
+      frag.append(actions);
       body.replaceChildren(frag);
     }catch(error){
       if(!isCurrent())return;
@@ -5326,10 +5351,16 @@ async function submitPrompt(event){
             if(qr.queued){if(built.hasNonTextMeta)toast(t('Desktop queue only sends plain text; skill/plan metadata was skipped'),5200);return}
             restoreInput();
             showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
-            if(!qr.errorShown&&!failure?.silentTransportSwitch)toast(t(threadInputErrorMessage(failure)),5200);
+            if(!qr.errorShown){
+              if(failure?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
+              else toast(t(threadInputErrorMessage(failure)),5200);
+            }
             return;
           }
-          restoreInput();if(!failure?.silentTransportSwitch)toast(t(threadInputErrorMessage(failure)),5200);return
+          restoreInput();
+          if(failure?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
+          else toast(t(threadInputErrorMessage(failure)),5200);
+          return
         }
         if(activeTurnId()===turnId)setActiveTurnId('');
         await syncActiveThread();
@@ -5344,10 +5375,16 @@ async function submitPrompt(event){
                 if(qr.queued){if(built.hasNonTextMeta)toast(t('Desktop queue only sends plain text; skill/plan metadata was skipped'),5200);return}
                 restoreInput();
                 showThreadLockBanner({threadId:originThreadId,text,rawText,mentions,attachments,model:chosenModel,effort:chosenEffort});
-                if(!qr.errorShown&&!refreshError?.silentTransportSwitch)toast(t(threadInputErrorMessage(refreshError)),5200);
+                if(!qr.errorShown){
+                  if(refreshError?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
+                  else toast(t(threadInputErrorMessage(refreshError)),5200);
+                }
                 return;
               }
-              restoreInput();if(!refreshError?.silentTransportSwitch)toast(t(threadInputErrorMessage(refreshError)),5200);return
+              restoreInput();
+              if(refreshError?.silentTransportSwitch)toast(t('Connection interrupted. Check chat before resending.'),5200);
+              else toast(t(threadInputErrorMessage(refreshError)),5200);
+              return
             }
             if(activeTurnId()===refreshed)setActiveTurnId('');
           }
@@ -6143,6 +6180,7 @@ function connectTerminal(terminalState){
       try{oldWs.close()}catch{}
       terminalState.ws=null;
       terminalState.reconnectAttempts=0;
+      terminalState.term?.write(`\r\n[${t('Switched terminal directory')}: ${shortPath(cwd)}]\r\n`);
     }else{
       return;
     }
