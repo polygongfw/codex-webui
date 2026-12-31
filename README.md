@@ -26,6 +26,10 @@ Codex WebUI connects directly to `codex app-server --stdio` and exposes the loca
 
 ![Codex WebUI desktop screenshot](./docs/assets/overview.png)
 
+<p align="center">
+  <img src="./docs/assets/mobile.png" alt="Codex WebUI mobile conversation list screenshot" width="300">
+</p>
+
 ## Highlights
 
 - Real `codex app-server --stdio` bridge over WebSocket

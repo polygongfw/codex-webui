@@ -26,6 +26,10 @@ Codex WebUI 直接连接 `codex app-server --stdio`，通过响应式浏览器�
 
 ![Codex WebUI 桌面截图](./docs/assets/overview.png)
 
+<p align="center">
+  <img src="./docs/assets/mobile.png" alt="Codex WebUI 移动端会话列表截图" width="300">
+</p>
+
 ## 主要功能
 
 - 通过 WebSocket 桥接真实 `codex app-server --stdio`
